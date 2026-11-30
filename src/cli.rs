@@ -1,21 +1,27 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::analyzer::{self, AnalysisOptions};
+use crate::cleanup::trash::TrashStore;
+use crate::cleanup::{
+    CleanupMode, CleanupPlan, build_explicit_candidates, discover_duplicate_candidates,
+    execute_cleanup_with_cancel,
+};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::duplicates::{self, MAX_WORKERS_CAP, ParallelConfig};
 use crate::error::AppError;
 use crate::format::{
-    format_analysis_summary, format_comparison, format_duplicates_report, format_duration,
-    format_history_listing, format_largest_summary, format_path_for_display, format_scan_errors,
-    format_scan_summary, format_stored_report_summary,
+    format_analysis_summary, format_cleanup_plan, format_cleanup_report, format_comparison,
+    format_duplicates_report, format_duration, format_history_listing, format_largest_summary,
+    format_path_for_display, format_scan_errors, format_scan_summary, format_stored_report_summary,
 };
 use crate::reports::compare::compare_reports;
 use crate::reports::csv_export::to_csv_bytes;
@@ -57,6 +63,8 @@ pub enum Commands {
     History(HistoryArgs),
     /// Compare two saved JSON reports or history records.
     Compare(CompareArgs),
+    /// Preview or safely clean up confirmed duplicates or explicitly selected files.
+    Clean(CleanArgs),
 }
 
 /// Common options shared by filesystem-scanning subcommands.
@@ -235,6 +243,62 @@ pub struct CompareArgs {
     pub si: bool,
 }
 
+/// Arguments for the `clean` subcommand.
+#[derive(Debug, Args)]
+pub struct CleanArgs {
+    /// Target root directory defining cleanup scope.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Explicit file paths to include for cleanup (must reside inside PATH).
+    #[arg(long = "target", value_name = "FILE")]
+    pub targets: Vec<PathBuf>,
+
+    /// Discover confirmed duplicate files under PATH (retaining one copy per group).
+    #[arg(long)]
+    pub duplicates: bool,
+
+    /// Execute cleanup instead of running in dry-run preview mode.
+    #[arg(long)]
+    pub execute: bool,
+
+    /// Non-interactive confirmation for moving targets to Trash.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Permanently delete files instead of moving them to Trash (irreversible).
+    #[arg(long)]
+    pub permanent: bool,
+
+    /// Explicit non-interactive confirmation required alongside `--permanent --execute`.
+    #[arg(long)]
+    pub confirm_permanent: bool,
+
+    /// Custom FreeDesktop Trash directory (defaults to XDG data Trash).
+    #[arg(long, value_name = "DIR")]
+    pub trash_dir: Option<PathBuf>,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
+
+    /// Allow traversal across filesystem mount points during duplicate discovery.
+    #[arg(long)]
+    pub cross_filesystems: bool,
+
+    /// Exclude entries matching an exact file or directory name (repeatable).
+    #[arg(long = "exclude", value_name = "NAME")]
+    pub exclude: Vec<String>,
+
+    /// Worker threads for parallel duplicate hashing (defaults to bounded CPU count).
+    #[arg(long, value_name = "COUNT")]
+    pub jobs: Option<u16>,
+
+    /// Suppress non-error progress output.
+    #[arg(long)]
+    pub quiet: bool,
+}
+
 /// Parses CLI arguments and dispatches without TTY progress output.
 pub fn run<I>(args: I, stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode
 where
@@ -403,6 +467,7 @@ fn dispatch(
         Commands::Report(args) => dispatch_report(args, stdout, stderr, stderr_is_tty, cancel),
         Commands::History(args) => dispatch_history(args, stdout, stderr),
         Commands::Compare(args) => dispatch_compare(args, stdout),
+        Commands::Clean(args) => dispatch_clean(args, stdout, stderr, stderr_is_tty, cancel),
     }
 }
 
@@ -542,6 +607,249 @@ fn dispatch_compare(args: CompareArgs, stdout: &mut impl Write) -> Result<(), Ap
         path: None,
         source,
     })
+}
+
+fn dispatch_clean(
+    args: CleanArgs,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stderr_is_tty: bool,
+    cancel: &AtomicBool,
+) -> Result<(), AppError> {
+    if args.targets.is_empty() && !args.duplicates {
+        return Err(AppError::CliUsage(
+            "specify --duplicates and/or at least one --target <FILE>".to_string(),
+        ));
+    }
+    if args.confirm_permanent && !args.permanent {
+        return Err(AppError::CliUsage(
+            "--confirm-permanent requires --permanent".to_string(),
+        ));
+    }
+    if args.permanent && args.trash_dir.is_some() {
+        return Err(AppError::CliUsage(
+            "--trash-dir cannot be combined with --permanent".to_string(),
+        ));
+    }
+
+    if let Some(jobs) = args.jobs {
+        if jobs == 0 || usize::from(jobs) > MAX_WORKERS_CAP {
+            return Err(AppError::CliUsage(format!(
+                "invalid --jobs value {jobs}: expected 1..={MAX_WORKERS_CAP}"
+            )));
+        }
+    }
+
+    let scope_root = ValidatedPath::directory(&args.path)?;
+    let unit_system = if args.si {
+        UnitSystem::Decimal
+    } else {
+        UnitSystem::Binary
+    };
+
+    if args.execute {
+        let stdin_is_tty = std::io::stdin().is_terminal();
+        if args.permanent && !args.confirm_permanent && !stdin_is_tty {
+            return Err(AppError::CliUsage(
+                "permanent deletion requires --confirm-permanent in non-interactive mode"
+                    .to_string(),
+            ));
+        }
+        if !args.permanent && !args.confirm && !stdin_is_tty {
+            return Err(AppError::CliUsage(
+                "cleanup execution requires --confirm in non-interactive mode".to_string(),
+            ));
+        }
+    }
+
+    let mut plan = CleanupPlan::default();
+    let mut scan_result_opt = None;
+
+    if args.duplicates {
+        let mount_policy = if args.cross_filesystems {
+            MountPolicy::CrossFilesystems
+        } else {
+            MountPolicy::StayOnFilesystem
+        };
+        let options = ScanOptions::new(scope_root.clone(), unit_system)
+            .with_mount_policy(mount_policy)
+            .with_excludes(args.exclude.iter().map(OsString::from).collect());
+        let show_progress = stderr_is_tty && !args.quiet;
+        let scan_result = run_scan(&options, stderr, show_progress)?;
+
+        let parallel_config = match args.jobs {
+            Some(j) => ParallelConfig::new(usize::from(j)),
+            None => ParallelConfig::default(),
+        };
+        let dup_report =
+            duplicates::find_duplicates_parallel_with_cancel(&scan_result, parallel_config, cancel);
+        if dup_report.cancelled || cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Cancelled);
+        }
+
+        let dup_plan =
+            discover_duplicate_candidates(&scan_result, &dup_report, scope_root.as_path());
+        merge_cleanup_plans(&mut plan, dup_plan);
+        scan_result_opt = Some(scan_result);
+    }
+
+    let scan_errors = scan_result_opt
+        .as_ref()
+        .map(|s| s.errors.as_slice())
+        .unwrap_or(&[]);
+
+    if !args.targets.is_empty() {
+        let explicit_plan = build_explicit_candidates(&args.targets, scope_root.as_path());
+        merge_cleanup_plans(&mut plan, explicit_plan);
+    }
+
+    let planned_mode = if !args.execute {
+        CleanupMode::DryRun
+    } else if args.permanent {
+        CleanupMode::PermanentDelete
+    } else {
+        CleanupMode::Trash
+    };
+
+    if !args.execute {
+        return write_output(
+            stdout,
+            stderr,
+            &format_cleanup_plan(&plan, CleanupMode::DryRun, unit_system),
+            scan_errors,
+        );
+    }
+
+    if plan.candidates.is_empty() {
+        write_output(
+            stdout,
+            stderr,
+            &format_cleanup_plan(&plan, planned_mode, unit_system),
+            scan_errors,
+        )?;
+        if !plan.rejected.is_empty() {
+            return Err(AppError::CliUsage(
+                "no valid cleanup targets remained after safety validation".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let confirmed = if planned_mode == CleanupMode::PermanentDelete {
+        args.confirm_permanent
+            || prompt_confirmation(
+                stdout,
+                &plan,
+                planned_mode,
+                unit_system,
+                "DELETE PERMANENTLY",
+            )?
+    } else {
+        args.confirm || prompt_confirmation(stdout, &plan, planned_mode, unit_system, "yes")?
+    };
+
+    if !confirmed {
+        writeln!(stdout, "Cleanup aborted by user.").map_err(|source| AppError::Io {
+            operation: "write stdout",
+            path: None,
+            source,
+        })?;
+        return Ok(());
+    }
+
+    let trash_store = if planned_mode == CleanupMode::Trash {
+        Some(match args.trash_dir {
+            Some(dir) => TrashStore::new(dir),
+            None => TrashStore::open_default()?,
+        })
+    } else {
+        None
+    };
+
+    let report = execute_cleanup_with_cancel(
+        &plan,
+        scope_root.as_path(),
+        planned_mode,
+        trash_store.as_ref(),
+        cancel,
+        &mut |_done, _total| {},
+    );
+
+    write_output(
+        stdout,
+        stderr,
+        &format_cleanup_report(&report, unit_system),
+        scan_errors,
+    )?;
+
+    if report.cancelled {
+        return Err(AppError::Cancelled);
+    }
+
+    if report.failed_count > 0 {
+        return Err(AppError::Io {
+            operation: "cleanup",
+            path: None,
+            source: std::io::Error::other(format!(
+                "{} cleanup item(s) failed",
+                report.failed_count
+            )),
+        });
+    }
+
+    Ok(())
+}
+
+fn merge_cleanup_plans(target: &mut CleanupPlan, other: CleanupPlan) {
+    let mut existing: HashSet<PathBuf> = target.candidates.iter().map(|c| c.path.clone()).collect();
+    for candidate in other.candidates {
+        if existing.insert(candidate.path.clone()) {
+            target.candidates.push(candidate);
+        }
+    }
+    target.rejected.extend(other.rejected);
+    target.recompute_totals();
+}
+
+fn prompt_confirmation(
+    stdout: &mut impl Write,
+    plan: &CleanupPlan,
+    mode: CleanupMode,
+    unit_system: UnitSystem,
+    expected_token: &str,
+) -> Result<bool, AppError> {
+    writeln!(stdout, "{}", format_cleanup_plan(plan, mode, unit_system)).map_err(|source| {
+        AppError::Io {
+            operation: "write stdout",
+            path: None,
+            source,
+        }
+    })?;
+    write!(
+        stdout,
+        "Type '{expected_token}' to proceed with {}: ",
+        mode.label()
+    )
+    .map_err(|source| AppError::Io {
+        operation: "write stdout",
+        path: None,
+        source,
+    })?;
+    stdout.flush().map_err(|source| AppError::Io {
+        operation: "flush stdout",
+        path: None,
+        source,
+    })?;
+
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|source| AppError::Io {
+            operation: "read stdin",
+            path: None,
+            source,
+        })?;
+    Ok(line.trim() == expected_token)
 }
 
 fn run_scan(

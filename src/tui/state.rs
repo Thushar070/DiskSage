@@ -7,9 +7,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
 use crate::analyzer::{AnalysisResult, DirectoryAggregate};
+use crate::cleanup::{
+    CleanupCandidate, CleanupMode, CleanupOutcomeStatus, CleanupPlan, CleanupReport,
+    discover_duplicate_candidates,
+};
 use crate::domain::{ByteSize, MountPolicy, UnitSystem};
 use crate::duplicates::{DuplicateReport, ParallelConfig};
-use crate::format::format_path_for_display;
+use crate::format::{format_cleanup_plan, format_path_for_display};
 use crate::reports::compare::ComparisonResult;
 use crate::reports::history::{HistoryEntry, HistoryIssue};
 use crate::scanner::{EntryKind, ScanCompleteness, ScanEntry, ScanResult};
@@ -23,10 +27,11 @@ pub enum Tab {
     Errors,
     Config,
     History,
+    Cleanup,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Largest,
         Tab::Distribution,
@@ -34,6 +39,7 @@ impl Tab {
         Tab::Errors,
         Tab::Config,
         Tab::History,
+        Tab::Cleanup,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +51,7 @@ impl Tab {
             Self::Errors => "5:Errors",
             Self::Config => "6:Config",
             Self::History => "7:History",
+            Self::Cleanup => "8:Cleanup",
         }
     }
 
@@ -140,6 +147,13 @@ pub enum InputMode {
     EditPath,
 }
 
+/// A cleanup candidate paired with its TUI selection checkbox state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiCleanupItem {
+    pub candidate: CleanupCandidate,
+    pub selected: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiAction {
     None,
@@ -148,6 +162,7 @@ pub enum TuiAction {
     CancelScan,
     RefreshHistory,
     CompareHistory { older_id: String, newer_id: String },
+    ExecuteCleanup,
 }
 
 /// Pure application state for the hybrid TUI.
@@ -173,6 +188,13 @@ pub struct TuiAppState {
     pub history_baseline_id: Option<String>,
     pub history_comparison: Option<ComparisonResult>,
     pub history_error: Option<String>,
+    pub cleanup_items: Vec<TuiCleanupItem>,
+    pub cleanup_cursor: usize,
+    pub cleanup_confirm_modal: bool,
+    pub cleanup_dry_run_preview: Option<String>,
+    pub cleanup_report: Option<CleanupReport>,
+    pub cleanup_error: Option<String>,
+    pub cleanup_in_progress: Option<(usize, usize)>,
     children_index: HashMap<PathBuf, Vec<TreeChild>>,
 }
 
@@ -208,6 +230,13 @@ impl TuiAppState {
             history_baseline_id: None,
             history_comparison: None,
             history_error: None,
+            cleanup_items: Vec::new(),
+            cleanup_cursor: 0,
+            cleanup_confirm_modal: false,
+            cleanup_dry_run_preview: None,
+            cleanup_report: None,
+            cleanup_error: None,
+            cleanup_in_progress: None,
             children_index: HashMap::new(),
         }
     }
@@ -226,7 +255,52 @@ impl TuiAppState {
             ScanStatus::Complete
         };
         self.children_index = build_children_index(&data.scan.entries, &data.analysis.directories);
+        let plan = discover_duplicate_candidates(&data.scan, &data.duplicates, &data.scan.root);
+        self.cleanup_items = plan
+            .candidates
+            .into_iter()
+            .map(|candidate| TuiCleanupItem {
+                candidate,
+                selected: false,
+            })
+            .collect();
+        self.cleanup_cursor = 0;
+        self.cleanup_confirm_modal = false;
+        self.cleanup_dry_run_preview = None;
+        self.cleanup_report = None;
+        self.cleanup_error = None;
+        self.cleanup_in_progress = None;
         self.data = Some(data);
+    }
+
+    pub fn selected_cleanup_plan(&self) -> CleanupPlan {
+        let mut plan = CleanupPlan::default();
+        for item in &self.cleanup_items {
+            if item.selected {
+                plan.candidates.push(item.candidate.clone());
+            }
+        }
+        plan.recompute_totals();
+        plan
+    }
+
+    pub fn apply_cleanup_report(&mut self, report: CleanupReport) {
+        let succeeded_paths: std::collections::HashSet<PathBuf> = report
+            .results
+            .iter()
+            .filter(|r| r.status == CleanupOutcomeStatus::Succeeded)
+            .map(|r| r.path.clone())
+            .collect();
+        self.cleanup_items
+            .retain(|item| !succeeded_paths.contains(&item.candidate.path));
+        if self.cleanup_cursor >= self.cleanup_items.len() {
+            self.cleanup_cursor = self.cleanup_items.len().saturating_sub(1);
+        }
+        self.cleanup_confirm_modal = false;
+        self.cleanup_in_progress = None;
+        self.cleanup_dry_run_preview = None;
+        self.cleanup_error = None;
+        self.cleanup_report = Some(report);
     }
 
     pub fn visible_children(&self) -> Vec<&TreeChild> {
@@ -291,6 +365,20 @@ impl TuiAppState {
                 self.show_help = false;
             }
             return TuiAction::None;
+        }
+
+        if self.cleanup_confirm_modal {
+            return match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.cleanup_confirm_modal = false;
+                    TuiAction::ExecuteCleanup
+                }
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                    self.cleanup_confirm_modal = false;
+                    TuiAction::None
+                }
+                _ => TuiAction::None,
+            };
         }
 
         match self.input_mode {
@@ -361,10 +449,48 @@ impl TuiAppState {
             KeyCode::Char('5') => self.switch_tab(Tab::Errors),
             KeyCode::Char('6') => self.switch_tab(Tab::Config),
             KeyCode::Char('7') => self.switch_tab(Tab::History),
+            KeyCode::Char('8') => self.switch_tab(Tab::Cleanup),
             KeyCode::Tab => self.switch_tab(self.tab.next()),
             KeyCode::BackTab => self.switch_tab(self.tab.prev()),
             KeyCode::Char('c') if matches!(self.status, ScanStatus::Scanning { .. }) => {
                 TuiAction::CancelScan
+            }
+            KeyCode::Char(' ') if self.tab == Tab::Cleanup => {
+                if let Some(item) = self.cleanup_items.get_mut(self.cleanup_cursor) {
+                    item.selected = !item.selected;
+                    self.cleanup_dry_run_preview = None;
+                    self.cleanup_error = None;
+                }
+                TuiAction::None
+            }
+            KeyCode::Char('a') if self.tab == Tab::Cleanup => {
+                let any_unselected = self.cleanup_items.iter().any(|i| !i.selected);
+                for item in &mut self.cleanup_items {
+                    item.selected = any_unselected;
+                }
+                self.cleanup_dry_run_preview = None;
+                self.cleanup_error = None;
+                TuiAction::None
+            }
+            KeyCode::Char('d') if self.tab == Tab::Cleanup => {
+                let plan = self.selected_cleanup_plan();
+                self.cleanup_dry_run_preview = Some(format_cleanup_plan(
+                    &plan,
+                    CleanupMode::DryRun,
+                    self.unit_system,
+                ));
+                self.cleanup_error = None;
+                TuiAction::None
+            }
+            KeyCode::Char('x') if self.tab == Tab::Cleanup => {
+                if self.cleanup_items.iter().any(|i| i.selected) {
+                    self.cleanup_error = None;
+                    self.cleanup_confirm_modal = true;
+                } else {
+                    self.cleanup_error =
+                        Some("No cleanup candidates selected (press Space to select)".to_string());
+                }
+                TuiAction::None
             }
             KeyCode::Char('r') if self.tab == Tab::History => TuiAction::RefreshHistory,
             KeyCode::Char(' ') if self.tab == Tab::History => {
@@ -464,6 +590,11 @@ impl TuiAppState {
             if len > 0 && self.history_selected + 1 < len {
                 self.history_selected += 1;
             }
+        } else if self.tab == Tab::Cleanup {
+            let len = self.cleanup_items.len();
+            if len > 0 && self.cleanup_cursor + 1 < len {
+                self.cleanup_cursor += 1;
+            }
         } else {
             self.list_scroll = self.list_scroll.saturating_add(1);
         }
@@ -474,6 +605,8 @@ impl TuiAppState {
             self.tree_selected = self.tree_selected.saturating_sub(1);
         } else if self.tab == Tab::History {
             self.history_selected = self.history_selected.saturating_sub(1);
+        } else if self.tab == Tab::Cleanup {
+            self.cleanup_cursor = self.cleanup_cursor.saturating_sub(1);
         } else {
             self.list_scroll = self.list_scroll.saturating_sub(1);
         }

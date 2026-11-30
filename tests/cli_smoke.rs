@@ -449,3 +449,127 @@ fn cli_report_history_and_compare_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_clean_dry_run_confirmation_gates_trash_and_permanent_delete() {
+    let dir = unique_temp_dir("cli-clean");
+    let target = dir.join("workspace");
+    let trash_dir = dir.join("trash");
+    fs::create_dir(&target).expect("create target");
+
+    let orig = target.join("a_orig.bin");
+    let dup = target.join("b_dup.bin");
+    let explicit = target.join("explicit.bin");
+    fs::write(&orig, vec![7u8; 300]).expect("write orig");
+    fs::write(&dup, vec![7u8; 300]).expect("write dup");
+    fs::write(&explicit, vec![9u8; 150]).expect("write explicit");
+
+    // 1. Dry-run by default: exit 0 and files remain untouched
+    let dry_out = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .arg("--duplicates")
+        .output()
+        .expect("execute clean dry-run");
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("Dry Run"));
+    assert!(orig.exists() && dup.exists());
+
+    // 2. Non-interactive --execute without --confirm fails with exit code 2
+    let no_confirm = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args(["--duplicates", "--execute"])
+        .output()
+        .expect("execute clean without confirm");
+    assert_eq!(no_confirm.status.code(), Some(2));
+    assert!(orig.exists() && dup.exists());
+
+    // 3. --execute --confirm --trash-dir moves duplicate to Trash and retains one copy
+    let trash_out = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args([
+            "--duplicates",
+            "--execute",
+            "--confirm",
+            "--trash-dir",
+            trash_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("execute clean trash");
+    assert_eq!(trash_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&trash_out.stdout).contains("succeeded: 1"));
+    assert_eq!([&orig, &dup].iter().filter(|p| p.exists()).count(), 1);
+    assert!(trash_dir.join("files").exists());
+    assert!(trash_dir.join("info").exists());
+
+    // 4. --permanent --execute without --confirm-permanent fails with exit code 2
+    let no_perm_confirm = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args([
+            "--target",
+            explicit.to_str().unwrap(),
+            "--execute",
+            "--permanent",
+            "--confirm",
+        ])
+        .output()
+        .expect("execute permanent without confirm-permanent");
+    assert_eq!(no_perm_confirm.status.code(), Some(2));
+    assert!(explicit.exists());
+
+    // 5. --permanent --execute --confirm-permanent unlinks explicit target
+    let perm_out = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args([
+            "--target",
+            explicit.to_str().unwrap(),
+            "--execute",
+            "--permanent",
+            "--confirm-permanent",
+        ])
+        .output()
+        .expect("execute permanent delete");
+    assert_eq!(perm_out.status.code(), Some(0));
+    assert!(!explicit.exists());
+
+    // 6. Protected system path is rejected in dry-run output
+    let protected_out = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args(["--target", "/etc/passwd"])
+        .output()
+        .expect("execute clean protected");
+    assert_eq!(protected_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&protected_out.stdout).contains("REJECTED:"));
+
+    // 7. Invalid confirmation flag combinations fail with exit code 2
+    let bad_confirm_perm = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args(["--duplicates", "--execute", "--confirm-permanent"])
+        .output()
+        .expect("execute clean invalid confirm-permanent");
+    assert_eq!(bad_confirm_perm.status.code(), Some(2));
+
+    let bad_perm_trash = Command::new(BIN)
+        .arg("clean")
+        .arg(&target)
+        .args([
+            "--duplicates",
+            "--execute",
+            "--permanent",
+            "--confirm-permanent",
+            "--trash-dir",
+            trash_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("execute clean permanent with trash-dir");
+    assert_eq!(bad_perm_trash.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -188,3 +188,67 @@ fn test_backend_renders_cleanly_at_small_typical_and_large_terminal_sizes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tui_cleanup_tab_selection_dry_run_and_confirmation_modal() {
+    let dir = unique_temp_dir("tui-cleanup");
+    fs::write(dir.join("a.bin"), vec![5u8; 256]).expect("write a");
+    fs::write(dir.join("b.bin"), vec![5u8; 256]).expect("write b");
+
+    let mut state = build_populated_state(&dir);
+    assert_eq!(state.cleanup_items.len(), 1);
+    assert!(!state.cleanup_items[0].selected);
+
+    state.handle_key(key(KeyCode::Char('8')));
+    assert_eq!(state.tab, Tab::Cleanup);
+
+    // Pressing 'x' before selecting shows error and does not open modal
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(!state.cleanup_confirm_modal);
+    assert!(state.cleanup_error.is_some());
+
+    // Select candidate with Space, preview dry-run with 'd'
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert!(state.cleanup_items[0].selected);
+    state.handle_key(key(KeyCode::Char('d')));
+    assert!(
+        state
+            .cleanup_dry_run_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Dry Run")
+    );
+
+    // Open confirmation modal with 'x', cancel with 'n' and Esc
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(state.cleanup_confirm_modal);
+    assert_eq!(state.handle_key(key(KeyCode::Char('n'))), TuiAction::None);
+    assert!(!state.cleanup_confirm_modal);
+
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(state.cleanup_confirm_modal);
+    assert_eq!(state.handle_key(key(KeyCode::Esc)), TuiAction::None);
+    assert!(!state.cleanup_confirm_modal);
+
+    // Ctrl-C while modal is open quits without executing cleanup
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(state.cleanup_confirm_modal);
+    assert_eq!(state.handle_key(ctrl_c()), TuiAction::Quit);
+
+    // Re-open modal and confirm with 'y'
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(state.cleanup_confirm_modal);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('y'))),
+        TuiAction::ExecuteCleanup
+    );
+    assert!(!state.cleanup_confirm_modal);
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|frame| draw(frame, &state))
+        .expect("draw cleanup tab");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -41,12 +41,15 @@ pub fn draw(frame: &mut Frame, state: &TuiAppState) {
         Tab::Errors => render_errors(frame, chunks[2], state),
         Tab::Config => render_config(frame, chunks[2], state),
         Tab::History => render_history(frame, chunks[2], state),
+        Tab::Cleanup => render_cleanup(frame, chunks[2], state),
     }
 
     render_footer(frame, chunks[3], state);
 
     if state.show_help {
         render_help_popup(frame, area);
+    } else if state.cleanup_confirm_modal {
+        render_cleanup_confirm_popup(frame, area, state);
     }
 }
 
@@ -555,6 +558,153 @@ fn render_history(frame: &mut Frame, area: Rect, state: &TuiAppState) {
     frame.render_widget(bottom_panel, rows[1]);
 }
 
+fn render_cleanup(frame: &mut Frame, area: Rect, state: &TuiAppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(9)])
+        .split(area);
+
+    if state.cleanup_items.is_empty() {
+        let mut msg_lines = vec![Line::from(
+            "No confirmed duplicate cleanup candidates available from current scan.",
+        )];
+        if let Some(report) = &state.cleanup_report {
+            msg_lines.push(Line::from(format!(
+                "Last cleanup ({}): {} succeeded, {} failed, reclaimed {}",
+                report.mode.label(),
+                report.succeeded_count,
+                report.failed_count,
+                format_byte_size(report.reclaimed_bytes, state.unit_system),
+            )));
+        }
+        let empty = Paragraph::new(msg_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Safe Cleanup (Space:Select  a:All  d:DryRun  x:Trash)"),
+            )
+            .wrap(Wrap { trim: true });
+        frame.render_widget(empty, rows[0]);
+    } else {
+        let items: Vec<ListItem> = state
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let mark = if item.selected { "[x]" } else { "[ ]" };
+                let line = format!(
+                    "{mark} [{}] {} ({})",
+                    item.candidate.category.label(),
+                    format_path_for_display(&item.candidate.path),
+                    format_byte_size(item.candidate.reclaimable_size, state.unit_system),
+                );
+                let style = if idx == state.cleanup_cursor {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect();
+
+        let visible_height = rows[0].height.saturating_sub(2) as usize;
+        let start = if visible_height == 0 {
+            0
+        } else {
+            state
+                .cleanup_cursor
+                .saturating_sub(visible_height.saturating_sub(1))
+        };
+        let end = (start + visible_height.max(1)).min(items.len());
+        let list = List::new(items[start..end].to_vec()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Safe Cleanup Candidates (Space:Select  a:All  d:DryRun  x:Move to Trash)"),
+        );
+        frame.render_widget(list, rows[0]);
+    }
+
+    let mut detail_lines = Vec::new();
+    let selected_plan = state.selected_cleanup_plan();
+    detail_lines.push(Line::from(format!(
+        "Selected: {} file(s) | Estimated reclaimable: {}",
+        selected_plan.candidates.len(),
+        format_byte_size(selected_plan.total_reclaimable_bytes, state.unit_system),
+    )));
+
+    if let Some((done, total)) = state.cleanup_in_progress {
+        detail_lines.push(Line::from(format!("Progress: {done}/{total}")));
+    }
+    if let Some(err) = &state.cleanup_error {
+        detail_lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else if let Some(preview) = &state.cleanup_dry_run_preview {
+        for line in preview.lines().take(5) {
+            detail_lines.push(Line::from(line.to_owned()));
+        }
+    } else if let Some(report) = &state.cleanup_report {
+        detail_lines.push(Line::from(format!(
+            "Last cleanup ({}): {} succeeded, {} failed, reclaimed {}",
+            report.mode.label(),
+            report.succeeded_count,
+            report.failed_count,
+            format_byte_size(report.reclaimed_bytes, state.unit_system),
+        )));
+    } else if let Some(item) = state.cleanup_items.get(state.cleanup_cursor) {
+        detail_lines.push(Line::from(format!("Reason: {}", item.candidate.reason)));
+        if let Some(note) = &item.candidate.safety_note {
+            detail_lines.push(Line::from(format!("Note: {note}")));
+        }
+    }
+
+    let details = Paragraph::new(detail_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Cleanup Preview & Details"),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(details, rows[1]);
+}
+
+fn render_cleanup_confirm_popup(frame: &mut Frame, area: Rect, state: &TuiAppState) {
+    let popup_area = Rect::new(
+        area.width / 8,
+        area.height / 4,
+        (area.width * 3 / 4).max(24).min(area.width),
+        (area.height / 2).max(8).min(area.height),
+    );
+    frame.render_widget(Clear, popup_area);
+    let plan = state.selected_cleanup_plan();
+    let lines = vec![
+        Line::from(Span::styled(
+            "Confirm Move to Trash",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("Target count: {} file(s)", plan.candidates.len())),
+        Line::from(format!(
+            "Estimated reclaimable space: {}",
+            format_byte_size(plan.total_reclaimable_bytes, state.unit_system),
+        )),
+        Line::from("Action: Move selected files to FreeDesktop Trash (recoverable)."),
+        Line::from("Press 'y' to confirm and move to Trash, or 'n' / Esc to cancel."),
+    ];
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Cleanup Confirmation"),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(modal, popup_area);
+}
+
 fn render_scrollable_lines(
     frame: &mut Frame,
     area: Rect,
@@ -579,7 +729,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiAppState) {
             format!("Path: {}_  (Enter to scan, Esc to cancel)", state.path_input)
         }
         InputMode::Normal => {
-            "q:Quit  Tab/1-7:View  j/k:Move  Enter/h:Dir  /:Filter  o:Sort  u:Units  s:Scan  c:Cancel  ?:Help"
+            "q:Quit  Tab/1-8:View  j/k:Move  Enter/h:Dir  /:Filter  o:Sort  u:Units  s:Scan  c:Cancel  ?:Help"
                 .to_owned()
         }
     };
@@ -599,10 +749,11 @@ fn render_help_popup(frame: &mut Frame, area: Rect) {
     frame.render_widget(Clear, popup_area);
     let help = Paragraph::new(vec![
         Line::from("Keyboard Shortcuts:"),
-        Line::from("  1..6 / Tab / Shift-Tab : Switch views"),
+        Line::from("  1..8 / Tab / Shift-Tab : Switch views"),
         Line::from("  Up/Down or j/k         : Navigate or scroll"),
         Line::from("  Enter / Right / l      : Open directory"),
         Line::from("  Backspace / Left / h   : Parent directory"),
+        Line::from("  Space / a / d / x      : Cleanup select / all / dry-run / trash"),
         Line::from("  /                      : Filter current directory"),
         Line::from("  o                      : Toggle sort (size / name)"),
         Line::from("  u                      : Toggle Binary / SI units"),

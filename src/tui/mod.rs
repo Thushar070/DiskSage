@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{self, Event};
 
 use crate::analyzer::{AnalysisOptions, analyze};
+use crate::cleanup::{CleanupMode, execute_cleanup, trash::TrashStore};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::duplicates::{ParallelConfig, find_duplicates_parallel_with_cancel};
 use crate::error::AppError;
@@ -145,6 +146,7 @@ fn event_loop(
                 TuiAction::CompareHistory { older_id, newer_id } => {
                     compare_history_entries(state, &older_id, &newer_id);
                 }
+                TuiAction::ExecuteCleanup => execute_tui_cleanup(state),
                 TuiAction::None => {}
             },
             Event::Resize(_, _) => {}
@@ -291,4 +293,37 @@ fn compare_history_entries(state: &mut TuiAppState, older_id: &str, newer_id: &s
             state.history_error = Some(err.to_string());
         }
     }
+}
+
+fn execute_tui_cleanup(state: &mut TuiAppState) {
+    let plan = state.selected_cleanup_plan();
+    if plan.candidates.is_empty() {
+        state.cleanup_error = Some("No cleanup candidates selected.".to_string());
+        return;
+    }
+
+    let scope_root = state
+        .data
+        .as_ref()
+        .map(|d| d.scan.root.clone())
+        .unwrap_or_else(|| state.current_dir.clone());
+
+    let store = match TrashStore::open_default() {
+        Ok(store) => store,
+        Err(err) => {
+            state.cleanup_error = Some(err.to_string());
+            return;
+        }
+    };
+
+    let report = execute_cleanup(
+        &plan,
+        &scope_root,
+        CleanupMode::Trash,
+        Some(&store),
+        &mut |done, total| {
+            state.cleanup_in_progress = Some((done, total));
+        },
+    );
+    state.apply_cleanup_report(report);
 }

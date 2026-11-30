@@ -1,6 +1,7 @@
 //! DiskSage CLI and domain foundation.
 
 pub mod analyzer;
+pub mod cleanup;
 pub mod cli;
 pub mod domain;
 pub mod duplicates;

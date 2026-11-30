@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::analyzer::{AnalysisResult, SizeTotal};
+use crate::cleanup::{CleanupMode, CleanupPlan, CleanupReport};
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
 use crate::duplicates::{DuplicateError, DuplicateReport};
 use crate::reports::ReportModel;
@@ -406,6 +407,76 @@ pub fn format_comparison(cmp: &ComparisonResult, system: UnitSystem) -> String {
             d.path,
             format_signed_bytes_delta(d.unique_bytes_delta, system),
             d.files_delta
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a `CleanupPlan` for dry-run preview or confirmation display.
+pub fn format_cleanup_plan(plan: &CleanupPlan, mode: CleanupMode, system: UnitSystem) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Cleanup plan ({}):", mode.label());
+    let _ = writeln!(
+        out,
+        "  candidates: {}, total size: {}, estimated reclaimable: {}, rejected: {}",
+        plan.candidates.len(),
+        format_byte_size(plan.total_candidate_bytes, system),
+        format_byte_size(plan.total_reclaimable_bytes, system),
+        plan.rejected.len(),
+    );
+
+    if plan.candidates.is_empty() && plan.rejected.is_empty() {
+        let _ = writeln!(out, "  No cleanup candidates found.");
+    }
+
+    for candidate in &plan.candidates {
+        let _ = writeln!(
+            out,
+            "  [{}] {} — {} (reclaimable: {}) | {}",
+            candidate.category.label(),
+            format_path_for_display(&candidate.path),
+            format_byte_size(candidate.size, system),
+            format_byte_size(candidate.reclaimable_size, system),
+            candidate.reason,
+        );
+        if let Some(note) = &candidate.safety_note {
+            let _ = writeln!(out, "      note: {note}");
+        }
+    }
+
+    for rejected in &plan.rejected {
+        let _ = writeln!(
+            out,
+            "  REJECTED: {} — {}",
+            format_path_for_display(&rejected.path),
+            rejected.reason
+        );
+    }
+
+    out.trim_end().to_owned()
+}
+
+/// Formats a `CleanupReport` after executing (or dry-running) cleanup.
+pub fn format_cleanup_report(report: &CleanupReport, system: UnitSystem) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Cleanup report ({}):", report.mode.label());
+    let _ = writeln!(
+        out,
+        "  succeeded: {}, failed: {}, skipped: {}, reclaimed: {} / {}",
+        report.succeeded_count,
+        report.failed_count,
+        report.skipped_count,
+        format_byte_size(report.reclaimed_bytes, system),
+        format_byte_size(report.attempted_bytes, system),
+    );
+    for item in &report.results {
+        let _ = writeln!(
+            out,
+            "  [{}] {} ({}) — {}",
+            item.status.label(),
+            format_path_for_display(&item.path),
+            format_byte_size(item.reclaimable_size, system),
+            item.detail,
         );
     }
     out.trim_end().to_owned()
