@@ -1,0 +1,9 @@
+[package]
+name = "disksage"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A Linux-first disk-usage analyzer with a CLI and hybrid terminal UI"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }

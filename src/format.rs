@@ -1,0 +1,142 @@
+use std::path::Path;
+
+use crate::domain::{ByteSize, ScanOptions, UnitSystem};
+
+const BINARY_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+const DECIMAL_UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+
+/// Formats an integer byte count deterministically for human-readable output.
+///
+/// Values strictly below the unit base (`1024` for binary, `1000` for decimal)
+/// are formatted as exact integer bytes (`e.g. "0 B"`, `"1023 B"`). Larger
+/// values are rounded half-up to two decimal places using `u128` arithmetic
+/// and promoted to the next unit when rounding reaches the base.
+pub fn format_byte_size(size: ByteSize, system: UnitSystem) -> String {
+    let bytes = size.as_u64();
+    let (base, units): (u128, &[&str]) = match system {
+        UnitSystem::Binary => (1024, BINARY_UNITS),
+        UnitSystem::Decimal => (1000, DECIMAL_UNITS),
+    };
+
+    if (bytes as u128) < base {
+        return format!("{bytes} B");
+    }
+
+    let bytes_u128 = bytes as u128;
+    let mut unit_idx = 0usize;
+    let mut divisor = 1u128;
+
+    while unit_idx + 1 < units.len() {
+        let Some(next_divisor) = divisor.checked_mul(base) else {
+            break;
+        };
+        if bytes_u128 < next_divisor {
+            break;
+        }
+        divisor = next_divisor;
+        unit_idx += 1;
+    }
+
+    let mut scaled = (bytes_u128 * 100 + divisor / 2) / divisor;
+    if scaled >= base * 100 && unit_idx + 1 < units.len() {
+        divisor *= base;
+        unit_idx += 1;
+        scaled = (bytes_u128 * 100 + divisor / 2) / divisor;
+    }
+
+    let whole = scaled / 100;
+    let frac = scaled % 100;
+    format!("{whole}.{frac:02} {}", units[unit_idx])
+}
+
+/// Formats a filesystem path for terminal display without emitting control sequences.
+pub fn format_path_for_display(path: &Path) -> String {
+    let lossy = path.to_string_lossy();
+    let mut sanitized = String::with_capacity(lossy.len());
+    for ch in lossy.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                sanitized.push(escaped);
+            }
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
+
+/// Formats the Phase 1 `scan` command configuration summary.
+pub fn format_scan_plan(options: &ScanOptions) -> String {
+    format!(
+        "Scan target validated (Phase 1 foundation; traversal not yet implemented)\n  root: {}\n  symlinks: {}\n  units: {}",
+        format_path_for_display(options.root.as_path()),
+        options.symlink_policy.as_str(),
+        options.unit_system.as_str(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_byte_formatting_boundaries_and_rounding() {
+        assert_eq!(format_byte_size(ByteSize::ZERO, UnitSystem::Binary), "0 B");
+        assert_eq!(
+            format_byte_size(ByteSize::new(1023), UnitSystem::Binary),
+            "1023 B"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(1024), UnitSystem::Binary),
+            "1.00 KiB"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(1536), UnitSystem::Binary),
+            "1.50 KiB"
+        );
+        // 1024 * 1024 - 1 = 1048575 -> 1023.999... KiB -> promotes to 1.00 MiB
+        assert_eq!(
+            format_byte_size(ByteSize::new(1_048_575), UnitSystem::Binary),
+            "1.00 MiB"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(1_048_576), UnitSystem::Binary),
+            "1.00 MiB"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(u64::MAX), UnitSystem::Binary),
+            "16.00 EiB"
+        );
+    }
+
+    #[test]
+    fn decimal_byte_formatting_boundaries_and_rounding() {
+        assert_eq!(
+            format_byte_size(ByteSize::new(999), UnitSystem::Decimal),
+            "999 B"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(1000), UnitSystem::Decimal),
+            "1.00 KB"
+        );
+        // 999_999 -> 999.999 KB -> promotes to 1.00 MB
+        assert_eq!(
+            format_byte_size(ByteSize::new(999_999), UnitSystem::Decimal),
+            "1.00 MB"
+        );
+        assert_eq!(
+            format_byte_size(ByteSize::new(u64::MAX), UnitSystem::Decimal),
+            "18.45 EB"
+        );
+    }
+
+    #[test]
+    fn path_display_escapes_control_characters() {
+        let malicious = Path::new("/tmp/bad\x1b[31m\nname");
+        let rendered = format_path_for_display(malicious);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\n'));
+        assert!(rendered.contains("\\u{1b}"));
+        assert!(rendered.contains("\\n"));
+    }
+}
