@@ -250,5 +250,17 @@ fn tui_cleanup_tab_selection_dry_run_and_confirmation_modal() {
         .draw(|frame| draw(frame, &state))
         .expect("draw cleanup tab");
 
+    let rendered: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        rendered.contains("8:Clean"),
+        "8:Cleanup tab must remain visible at 80-column terminal width"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -757,9 +757,11 @@ fn dispatch_clean(
                 planned_mode,
                 unit_system,
                 "DELETE PERMANENTLY",
+                cancel,
             )?
     } else {
-        args.confirm || prompt_confirmation(stdout, &plan, planned_mode, unit_system, "yes")?
+        args.confirm
+            || prompt_confirmation(stdout, &plan, planned_mode, unit_system, "yes", cancel)?
     };
 
     if !confirmed {
@@ -831,7 +833,12 @@ fn prompt_confirmation(
     mode: CleanupMode,
     unit_system: UnitSystem,
     expected_token: &str,
+    cancel: &AtomicBool,
 ) -> Result<bool, AppError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::Cancelled);
+    }
+
     writeln!(stdout, "{}", format_cleanup_plan(plan, mode, unit_system)).map_err(|source| {
         AppError::Io {
             operation: "write stdout",
@@ -855,14 +862,35 @@ fn prompt_confirmation(
         source,
     })?;
 
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|source| AppError::Io {
-            operation: "read stdin",
-            path: None,
-            source,
-        })?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = std::io::stdin().read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+
+    let line = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Cancelled);
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(res) => {
+                break res.map_err(|source| AppError::Io {
+                    operation: "read stdin",
+                    path: None,
+                    source,
+                })?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AppError::Cancelled);
+            }
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::Cancelled);
+    }
     Ok(line.trim() == expected_token)
 }
 

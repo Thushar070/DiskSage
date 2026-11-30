@@ -98,7 +98,21 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiAppState) {
     frame.render_widget(header, area);
 }
 
+fn compact_tab_label(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Overview => "1:Over",
+        Tab::Largest => "2:Large",
+        Tab::Distribution => "3:Dist",
+        Tab::Duplicates => "4:Dup",
+        Tab::Errors => "5:Err",
+        Tab::Config => "6:Cfg",
+        Tab::History => "7:Hist",
+        Tab::Cleanup => "8:Clean",
+    }
+}
+
 fn render_tabs(frame: &mut Frame, area: Rect, state: &TuiAppState) {
+    let compact = area.width < 105;
     let mut spans = Vec::new();
     for tab in Tab::ALL {
         let active = tab == state.tab;
@@ -110,8 +124,13 @@ fn render_tabs(frame: &mut Frame, area: Rect, state: &TuiAppState) {
         } else {
             Style::default().fg(Color::Gray)
         };
-        let marker = if active { "*" } else { " " };
-        spans.push(Span::styled(format!("{marker}{} ", tab.label()), style));
+        let label = if compact {
+            compact_tab_label(tab)
+        } else {
+            tab.label()
+        };
+        let marker = if active { "*" } else { "" };
+        spans.push(Span::styled(format!("{marker}{label}"), style));
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
