@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::domain::{ByteSize, MountPolicy, ScanOptions};
 use crate::error::{AppError, PathValidationError};
@@ -129,6 +132,8 @@ pub struct ScanStats {
     pub entries_processed: u64,
     /// Subdirectories not descended into because `MountPolicy::StayOnFilesystem` blocked crossing a mount boundary.
     pub skipped_mount_boundaries: u64,
+    /// Entries skipped because their basename matched an `--exclude` rule.
+    pub skipped_exclusions: u64,
     /// Non-fatal traversal or metadata errors encountered.
     pub errors: u64,
 }
@@ -160,23 +165,41 @@ impl ScanStats {
     }
 }
 
-/// Complete output of a Phase 2 filesystem traversal.
+/// Complete output of a filesystem traversal.
 #[derive(Debug)]
 pub struct ScanResult {
     pub root: PathBuf,
     pub entries: Vec<ScanEntry>,
     pub errors: Vec<ScanError>,
     pub stats: ScanStats,
+    pub duration: Duration,
 }
 
 /// Traverses the validated root directory iteratively without following symlinks.
 pub fn scan(options: &ScanOptions) -> Result<ScanResult, AppError> {
-    scan_with_device_predicate(options, |root_dev, entry_dev| match (root_dev, entry_dev) {
-        (Some(r), Some(e)) => r == e,
-        _ => true,
-    })
+    scan_with_progress(options, |_| {})
 }
 
+/// Traverses the validated root directory, invoking `on_progress` with total
+/// entries processed so far as traversal advances.
+pub fn scan_with_progress<P>(
+    options: &ScanOptions,
+    mut on_progress: P,
+) -> Result<ScanResult, AppError>
+where
+    P: FnMut(u64),
+{
+    scan_internal(
+        options,
+        |root_dev, entry_dev| match (root_dev, entry_dev) {
+            (Some(r), Some(e)) => r == e,
+            _ => true,
+        },
+        &mut on_progress,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn scan_with_device_predicate<F>(
     options: &ScanOptions,
     same_filesystem: F,
@@ -184,6 +207,21 @@ pub(crate) fn scan_with_device_predicate<F>(
 where
     F: Fn(Option<u64>, Option<u64>) -> bool,
 {
+    let mut noop = |_| {};
+    scan_internal(options, same_filesystem, &mut noop)
+}
+
+fn scan_internal<F, P>(
+    options: &ScanOptions,
+    same_filesystem: F,
+    on_progress: &mut P,
+) -> Result<ScanResult, AppError>
+where
+    F: Fn(Option<u64>, Option<u64>) -> bool,
+    P: FnMut(u64),
+{
+    let started = Instant::now();
+    let exclude_set: HashSet<OsString> = options.excludes.iter().cloned().collect();
     let root_path = options.root.as_path().to_path_buf();
     let root_meta = fs::metadata(&root_path).map_err(|err| AppError::InvalidPath {
         path: root_path.clone(),
@@ -248,6 +286,15 @@ where
             };
 
             let entry_path = dir_entry.path();
+            if !exclude_set.is_empty()
+                && entry_path
+                    .file_name()
+                    .is_some_and(|name| exclude_set.contains(name))
+            {
+                stats.skipped_exclusions = stats.skipped_exclusions.saturating_add(1);
+                continue;
+            }
+
             let meta = match fs::symlink_metadata(&entry_path) {
                 Ok(meta) => meta,
                 Err(err) => {
@@ -266,6 +313,7 @@ where
             let (kind, logical_size) = classify_entry(&entry_path, &meta);
 
             stats.record_entry(kind);
+            on_progress(stats.entries_processed);
             entries.push(ScanEntry {
                 path: entry_path.clone(),
                 kind,
@@ -293,6 +341,7 @@ where
         entries,
         errors,
         stats,
+        duration: started.elapsed(),
     })
 }
 

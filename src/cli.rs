@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
@@ -10,7 +11,8 @@ use crate::analyzer::{self, AnalysisOptions};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::error::AppError;
 use crate::format::{
-    format_analysis_summary, format_largest_summary, format_scan_errors, format_scan_summary,
+    format_analysis_summary, format_duration, format_largest_summary, format_scan_errors,
+    format_scan_summary,
 };
 use crate::scanner;
 
@@ -38,9 +40,9 @@ pub enum Commands {
     Largest(LargestArgs),
 }
 
-/// Arguments for the `scan` subcommand.
+/// Common options shared by filesystem-scanning subcommands.
 #[derive(Debug, Args)]
-pub struct ScanArgs {
+pub struct CommonScanArgs {
     /// Directory path to inspect.
     #[arg(value_name = "PATH")]
     pub path: PathBuf,
@@ -52,50 +54,60 @@ pub struct ScanArgs {
     /// Allow descending into subdirectories on different filesystems.
     #[arg(long)]
     pub cross_filesystems: bool,
+
+    /// Exclude entries whose exact filename/dirname matches NAME (repeatable).
+    #[arg(long = "exclude", value_name = "NAME")]
+    pub excludes: Vec<OsString>,
+
+    /// Suppress interactive progress updates on stderr.
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+/// Arguments for the `scan` subcommand.
+#[derive(Debug, Args)]
+pub struct ScanArgs {
+    #[command(flatten)]
+    pub common: CommonScanArgs,
 }
 
 /// Arguments for the `analyze` subcommand.
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
-    /// Directory path to analyze.
-    #[arg(value_name = "PATH")]
-    pub path: PathBuf,
+    #[command(flatten)]
+    pub common: CommonScanArgs,
 
     /// Maximum number of largest files and directories to display.
     #[arg(long, default_value_t = 10, value_name = "COUNT")]
     pub top: usize,
-
-    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
-    #[arg(long)]
-    pub si: bool,
-
-    /// Allow descending into subdirectories on different filesystems.
-    #[arg(long)]
-    pub cross_filesystems: bool,
 }
 
 /// Arguments for the `largest` subcommand.
 #[derive(Debug, Args)]
 pub struct LargestArgs {
-    /// Directory path to inspect.
-    #[arg(value_name = "PATH")]
-    pub path: PathBuf,
+    #[command(flatten)]
+    pub common: CommonScanArgs,
 
     /// Maximum number of largest files and directories to display.
     #[arg(long, default_value_t = 20, value_name = "COUNT")]
     pub top: usize,
-
-    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
-    #[arg(long)]
-    pub si: bool,
-
-    /// Allow descending into subdirectories on different filesystems.
-    #[arg(long)]
-    pub cross_filesystems: bool,
 }
 
-/// Parses CLI arguments, dispatches the command, and maps errors to exit codes.
+/// Parses CLI arguments and dispatches without TTY progress output.
 pub fn run<I>(args: I, stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode
+where
+    I: IntoIterator<Item = OsString>,
+{
+    run_with_tty(args, stdout, stderr, false)
+}
+
+/// Parses CLI arguments, dispatches, and emits rate-limited progress on TTY stderr.
+pub fn run_with_tty<I>(
+    args: I,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stderr_is_tty: bool,
+) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -104,7 +116,7 @@ where
         Err(err) => return handle_clap_error(err, stdout, stderr),
     };
 
-    match dispatch(cli, stdout, stderr) {
+    match dispatch(cli, stdout, stderr, stderr_is_tty) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -133,11 +145,16 @@ fn handle_clap_error(
     }
 }
 
-fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), AppError> {
+fn dispatch(
+    cli: Cli,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stderr_is_tty: bool,
+) -> Result<(), AppError> {
     match cli.command {
         Commands::Scan(args) => {
-            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
-            let result = scanner::scan(&options)?;
+            let options = build_scan_options(&args.common)?;
+            let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
             write_output(
                 stdout,
                 stderr,
@@ -146,8 +163,8 @@ fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Resul
             )
         }
         Commands::Analyze(args) => {
-            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
-            let result = scanner::scan(&options)?;
+            let options = build_scan_options(&args.common)?;
+            let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
             let analysis = analyzer::analyze(
                 &result,
                 AnalysisOptions {
@@ -163,8 +180,8 @@ fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Resul
             )
         }
         Commands::Largest(args) => {
-            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
-            let result = scanner::scan(&options)?;
+            let options = build_scan_options(&args.common)?;
+            let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
             let analysis = analyzer::analyze(
                 &result,
                 AnalysisOptions {
@@ -182,23 +199,57 @@ fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Resul
     }
 }
 
-fn build_scan_options(
-    path: PathBuf,
-    si: bool,
-    cross_filesystems: bool,
-) -> Result<ScanOptions, AppError> {
-    let root = ValidatedPath::directory(path)?;
-    let unit_system = if si {
+fn run_scan(
+    options: &ScanOptions,
+    stderr: &mut impl Write,
+    show_progress: bool,
+) -> Result<scanner::ScanResult, AppError> {
+    if !show_progress {
+        return scanner::scan(options);
+    }
+
+    let started = Instant::now();
+    let mut last_draw = Instant::now();
+    let mut drew_progress = false;
+    let interval = Duration::from_millis(100);
+
+    let result = scanner::scan_with_progress(options, |count| {
+        if count % 100 == 0 || last_draw.elapsed() >= interval {
+            let _ = write!(
+                stderr,
+                "\rScanning... {} entries ({})",
+                count,
+                format_duration(started.elapsed())
+            );
+            let _ = stderr.flush();
+            last_draw = Instant::now();
+            drew_progress = true;
+        }
+    });
+
+    if drew_progress {
+        let _ = write!(stderr, "\r\x1b[2K");
+        let _ = stderr.flush();
+    }
+
+    result
+}
+
+fn build_scan_options(common: &CommonScanArgs) -> Result<ScanOptions, AppError> {
+    let root = ValidatedPath::directory(&common.path)?;
+    let unit_system = if common.si {
         UnitSystem::Decimal
     } else {
         UnitSystem::Binary
     };
-    let mount_policy = if cross_filesystems {
+    let mount_policy = if common.cross_filesystems {
         MountPolicy::CrossFilesystems
     } else {
         MountPolicy::StayOnFilesystem
     };
-    Ok(ScanOptions::new(root, unit_system).with_mount_policy(mount_policy))
+    Ok(ScanOptions::new(root, unit_system)
+        .with_mount_policy(mount_policy)
+        .with_excludes(common.excludes.clone()))
 }
 
 fn write_output(
@@ -263,6 +314,8 @@ mod tests {
             let (code, out, err) = exec(&["disksage", flag]);
             assert_eq!(code, ExitCode::SUCCESS);
             assert!(out.contains("scan"));
+            assert!(out.contains("analyze"));
+            assert!(out.contains("largest"));
             assert!(err.is_empty());
         }
 
@@ -283,6 +336,8 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(out.contains("<PATH>"));
         assert!(out.contains("--si"));
+        assert!(out.contains("--exclude"));
+        assert!(out.contains("--quiet"));
         assert!(err.is_empty());
     }
 
@@ -318,6 +373,7 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(out.contains("binary (base-1024)"));
         assert!(out.contains("never-follow"));
+        assert!(out.contains("duration:"));
         assert!(err.is_empty());
 
         let (code, out, err) = exec(&["disksage", "scan", dir_str, "--si"]);
@@ -378,6 +434,48 @@ mod tests {
         );
         assert_eq!(code, ExitCode::FAILURE);
         assert!(String::from_utf8_lossy(&err).contains("write stdout failed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tty_progress_writes_only_when_not_quiet() {
+        let dir = unique_temp_dir("tty-progress");
+        for i in 0..105 {
+            fs::write(dir.join(format!("f_{i}.txt")), b"x").expect("write file");
+        }
+        let dir_arg = dir.as_os_str().to_os_string();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_tty(
+            [
+                OsString::from("disksage"),
+                OsString::from("scan"),
+                dir_arg.clone(),
+            ],
+            &mut out,
+            &mut err,
+            true,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(String::from_utf8_lossy(&err).contains("Scanning..."));
+
+        let mut out_q = Vec::new();
+        let mut err_q = Vec::new();
+        let code_q = run_with_tty(
+            [
+                OsString::from("disksage"),
+                OsString::from("scan"),
+                dir_arg,
+                OsString::from("--quiet"),
+            ],
+            &mut out_q,
+            &mut err_q,
+            true,
+        );
+        assert_eq!(code_q, ExitCode::SUCCESS);
+        assert!(err_q.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

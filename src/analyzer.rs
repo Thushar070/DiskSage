@@ -459,6 +459,7 @@ mod tests {
                 entries_processed: 3,
                 ..Default::default()
             },
+            duration: std::time::Duration::ZERO,
         };
 
         let analysis = analyze(&scan, AnalysisOptions::default());
@@ -493,6 +494,7 @@ mod tests {
                 entries: entries_a,
                 errors: Vec::new(),
                 stats,
+                duration: std::time::Duration::ZERO,
             },
             AnalysisOptions {
                 top_n: 2,
@@ -505,6 +507,7 @@ mod tests {
                 entries: entries_b,
                 errors: Vec::new(),
                 stats,
+                duration: std::time::Duration::ZERO,
             },
             AnalysisOptions {
                 top_n: 2,
@@ -547,6 +550,7 @@ mod tests {
                 errors: 1,
                 ..Default::default()
             },
+            duration: std::time::Duration::ZERO,
         };
 
         let analysis = analyze(&scan, AnalysisOptions::default());

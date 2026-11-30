@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -166,6 +167,7 @@ pub struct ScanOptions {
     pub symlink_policy: SymlinkPolicy,
     pub mount_policy: MountPolicy,
     pub unit_system: UnitSystem,
+    pub excludes: Vec<OsString>,
 }
 
 impl ScanOptions {
@@ -175,11 +177,17 @@ impl ScanOptions {
             symlink_policy: SymlinkPolicy::NeverFollow,
             mount_policy: MountPolicy::StayOnFilesystem,
             unit_system,
+            excludes: Vec::new(),
         }
     }
 
     pub fn with_mount_policy(mut self, mount_policy: MountPolicy) -> Self {
         self.mount_policy = mount_policy;
+        self
+    }
+
+    pub fn with_excludes(mut self, excludes: Vec<OsString>) -> Self {
+        self.excludes = excludes;
         self
     }
 }

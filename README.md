@@ -2,21 +2,23 @@
 
 A Linux-first disk-usage analyzer written in Rust.
 
-> **Project status:** Phase 3 (Storage aggregation and largest-entry analysis). Duplicate detection, parallel processing, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
+> **Project status:** Phase 4 (Useful CLI commands). Duplicate detection, parallel processing, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
 
-## Currently Implemented (Phases 0–3)
+## Currently Implemented (Phases 0–4)
 
 - `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`:
-  - `scan <PATH> [--si] [--cross-filesystems]`
-  - `analyze <PATH> [--top <COUNT>] [--si] [--cross-filesystems]`
-  - `largest <PATH> [--top <COUNT>] [--si] [--cross-filesystems]`
-- Iterative filesystem traversal (`scanner::scan`) without following symbolic links (`SymlinkPolicy::NeverFollow`) and staying on the root filesystem by default (`MountPolicy::StayOnFilesystem`), preserving non-UTF-8 Unix paths.
+  - `scan <PATH> [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
+  - `analyze <PATH> [--top <COUNT>] [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
+  - `largest <PATH> [--top <COUNT>] [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
+- Iterative filesystem traversal (`scanner::scan`) without following symbolic links (`SymlinkPolicy::NeverFollow`), staying on the root filesystem by default (`MountPolicy::StayOnFilesystem`), supporting exact-basename `--exclude` rules, preserving non-UTF-8 Unix paths, and measuring scan duration.
 - Deterministic storage aggregation (`analyzer::analyze`):
   - Unique logical size (hard-link deduplication by `(device_id, inode)`) and apparent logical size.
   - Per-directory totals, file/directory counts, and incomplete-scan propagation to parent directories.
   - Top-N largest files and largest directories with deterministic tie-breaking.
-  - Metadata/filename-based extension distribution (dotfiles, extensionless files, multi-extension names, case normalization).
-- Deterministic binary (base-1024) and decimal (base-1000) byte-size formatting and control-character-safe path display.
+  - Metadata/filename-based extension distribution.
+- Script-friendly `stdout`/`stderr` separation:
+  - `stdout` receives command results only.
+  - `stderr` receives warnings, errors, and rate-limited progress updates only when attached to an interactive terminal (suppressed when redirected or with `--quiet`).
 - Deterministic exit codes (`0` success, `1` I/O failure, `2` CLI usage error, `3` invalid path).
 - Linux CI workflow for formatting, build, tests, Clippy, documentation, and MSRV (`1.85`).
 
@@ -31,7 +33,7 @@ A Linux-first disk-usage analyzer written in Rust.
 cargo build
 cargo run -- --help
 cargo run -- scan .
-cargo run -- analyze . --top 10
+cargo run -- analyze . --top 10 --exclude target --exclude .git
 cargo run -- largest . --top 20
 ```
 

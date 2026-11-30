@@ -20,7 +20,13 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn cli_help_and_subcommand_help_exit_zero() {
-    for args in [&["--help"][..], &["-h"][..], &["scan", "--help"][..]] {
+    for args in [
+        &["--help"][..],
+        &["-h"][..],
+        &["scan", "--help"][..],
+        &["analyze", "--help"][..],
+        &["largest", "--help"][..],
+    ] {
         let output = Command::new(BIN)
             .args(args)
             .output()
@@ -30,7 +36,6 @@ fn cli_help_and_subcommand_help_exit_zero() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stdout.contains("Usage:"));
-        assert!(stdout.contains("scan"));
         assert!(stderr.is_empty());
     }
 }
@@ -61,6 +66,8 @@ fn cli_usage_errors_exit_two_on_stderr() {
         &["scan"][..],
         &["--not-a-flag"][..],
         &["scan", "/tmp", "--unexpected"][..],
+        &["scan", "/tmp", "--top", "5"][..],
+        &["largest", "/tmp", "--top", "not-a-number"][..],
     ] {
         let output = Command::new(BIN)
             .args(args)
@@ -90,6 +97,7 @@ fn cli_scan_valid_directory_exits_zero() {
     assert!(stdout.contains("stay-on-filesystem"));
     assert!(stdout.contains("binary (base-1024)"));
     assert!(stdout.contains("files: 1, dirs: 1"));
+    assert!(stdout.contains("duration:"));
     assert!(output.stderr.is_empty());
 
     let si_output = Command::new(BIN)
@@ -128,6 +136,76 @@ fn cli_scan_valid_directory_exits_zero() {
     assert!(largest_stdout.contains("Largest entries (complete"));
     assert!(largest_stdout.contains("sample.txt"));
     assert!(largest_output.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_scan_empty_dir_and_exclude_rules_work() {
+    let dir = unique_temp_dir("exclude-empty");
+    let empty_sub = dir.join("empty_sub");
+    let ignored_dir = dir.join("ignored_dir");
+    fs::create_dir(&empty_sub).expect("create empty_sub");
+    fs::create_dir(&ignored_dir).expect("create ignored_dir");
+    fs::write(ignored_dir.join("big.bin"), vec![0u8; 4096]).expect("write ignored big.bin");
+    fs::write(dir.join("keep.txt"), vec![0u8; 1024]).expect("write keep.txt");
+    fs::write(dir.join("skip.tmp"), vec![0u8; 2048]).expect("write skip.tmp");
+
+    let empty_out = Command::new(BIN)
+        .arg("scan")
+        .arg(&empty_sub)
+        .output()
+        .expect("execute scan on empty dir");
+    assert_eq!(empty_out.status.code(), Some(0));
+    let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
+    assert!(empty_stdout.contains("files: 0, dirs: 1"));
+    assert!(empty_stdout.contains("duration:"));
+
+    let analyze_out = Command::new(BIN)
+        .arg("analyze")
+        .arg(&dir)
+        .args(["--exclude", "ignored_dir", "--exclude", "skip.tmp", "--si"])
+        .output()
+        .expect("execute analyze with excludes");
+    assert_eq!(analyze_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&analyze_out.stdout);
+    assert!(stdout.contains("unique logical size: 1.02 KB (1024 B)"));
+    assert!(stdout.contains("files: 1, directories: 2"));
+    assert!(!stdout.contains("big.bin"));
+    assert!(!stdout.contains("skip.tmp"));
+    assert!(analyze_out.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_largest_top_zero_and_default_handle_empty_and_nested() {
+    let dir = unique_temp_dir("largest-edge");
+    let sub = dir.join("nested");
+    fs::create_dir(&sub).expect("create nested");
+    fs::write(sub.join("empty.txt"), b"").expect("write empty.txt");
+    fs::write(sub.join("data.bin"), vec![1u8; 2048]).expect("write data.bin");
+
+    let top_zero = Command::new(BIN)
+        .arg("largest")
+        .arg(&dir)
+        .args(["--top", "0"])
+        .output()
+        .expect("execute largest --top 0");
+    assert_eq!(top_zero.status.code(), Some(0));
+    let zero_stdout = String::from_utf8_lossy(&top_zero.stdout);
+    assert!(zero_stdout.contains("Largest files:\n  (none)"));
+    assert!(zero_stdout.contains("Largest directories:\n  (none)"));
+
+    let default_largest = Command::new(BIN)
+        .arg("largest")
+        .arg(&dir)
+        .output()
+        .expect("execute largest default");
+    assert_eq!(default_largest.status.code(), Some(0));
+    let def_stdout = String::from_utf8_lossy(&default_largest.stdout);
+    assert!(def_stdout.contains("2.00 KiB"));
+    assert!(def_stdout.contains("data.bin"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -190,5 +268,40 @@ fn cli_scan_preserves_non_utf8_path_and_escapes_control_chars() {
     assert!(!stdout.contains('\x1b'));
     assert!(stdout.contains("\\u{1b}"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_partial_scan_separates_stdout_and_stderr_without_tty_escapes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("partial-stderr");
+    let locked = dir.join("locked");
+    fs::create_dir(&locked).expect("create locked");
+    fs::write(dir.join("ok.txt"), b"ok").expect("write ok.txt");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let is_unreadable = fs::read_dir(&locked).is_err();
+
+    let output = Command::new(BIN)
+        .arg("scan")
+        .arg(&dir)
+        .output()
+        .expect("execute scan on partial dir");
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains('\x1b'));
+    assert!(!stderr.contains('\x1b'));
+    assert!(!stderr.contains("Scanning..."));
+
+    if is_unreadable {
+        assert!(stdout.contains("Scan partial"));
+        assert!(stderr.contains("warning: read directory"));
+        assert!(stderr.contains("permission denied"));
+    }
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore perms");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::analyzer::{AnalysisResult, SizeTotal};
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
@@ -68,11 +69,21 @@ pub fn format_path_for_display(path: &Path) -> String {
     sanitized
 }
 
-/// Formats the Phase 2 filesystem traversal summary for stdout.
+/// Formats a `Duration` concisely for CLI summaries.
+pub fn format_duration(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", duration.as_secs_f64())
+    }
+}
+
+/// Formats the filesystem traversal summary for stdout.
 pub fn format_scan_summary(options: &ScanOptions, result: &ScanResult) -> String {
     let stats = &result.stats;
     format!(
-        "Scan {} ({})\n  root: {}\n  symlinks: {}\n  mounts: {}\n  units: {}\n  entries: {} (files: {}, dirs: {}, symlinks: {}, broken: {}, other: {})\n  skipped mounts: {}\n  errors: {}",
+        "Scan {} ({})\n  root: {}\n  symlinks: {}\n  mounts: {}\n  units: {}\n  entries: {} (files: {}, dirs: {}, symlinks: {}, broken: {}, other: {})\n  skipped mounts: {}, excluded: {}\n  duration: {}\n  errors: {}",
         stats.completeness().as_str(),
         if stats.errors == 0 {
             "all discovered entries inspected"
@@ -90,6 +101,8 @@ pub fn format_scan_summary(options: &ScanOptions, result: &ScanResult) -> String
         stats.broken_symlinks,
         stats.other_entries,
         stats.skipped_mount_boundaries,
+        stats.skipped_exclusions,
+        format_duration(result.duration),
         stats.errors,
     )
 }
