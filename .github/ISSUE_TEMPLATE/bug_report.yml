@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a bug or unexpected behavior in DiskSage
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue with DiskSage. Please avoid including sensitive personal paths or private file contents.
+  - type: input
+    id: version
+    attributes:
+      label: DiskSage version
+      description: Output of `disksage --version`
+      placeholder: "disksage 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Linux environment
+      description: Distribution, kernel (`uname -r`), and filesystem type (`df -T <PATH>`)
+      placeholder: "Kali Linux 2026.3, 7.1.5+kali-amd64, ext4"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact command or TUI actions that triggered the issue
+      placeholder: |
+        disksage duplicates /path/to/dir --jobs 4
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: Include exit code and stderr/stdout output (redact private paths if needed)
+    validations:
+      required: true

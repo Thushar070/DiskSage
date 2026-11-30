@@ -2,3 +2,5 @@
 **/*.rs.bk
 *.md
 !/README.md
+!/CONTRIBUTING.md
+!/SECURITY.md

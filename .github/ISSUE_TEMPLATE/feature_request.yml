@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an improvement or enhancement for DiskSage
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the disk-management task or limitation you encountered.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would like DiskSage (CLI or TUI) to behave.
+    validations:
+      required: true

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A Linux-first disk-usage analyzer with a CLI and hybrid terminal UI"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Thushar070/DiskSage"
+keywords = ["disk-usage", "storage", "duplicates", "tui", "linux"]
+categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 blake3 = "1.8.8"

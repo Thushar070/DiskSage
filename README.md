@@ -2,14 +2,14 @@
 
 A Linux-first disk-usage analyzer written in Rust with a scriptable CLI and a hybrid interactive Terminal User Interface (TUI).
 
-> **Project status:** Phase 10 complete (Release-Candidate Preparation). All planned phases (0–10) are implemented and verified.
+> **Project status:** Feature-complete through Phase 10 (Release-Candidate Preparation).
 
 ## Features
 
-- **Filesystem Scanning (`scan`)**: Iterative traversal that never follows symlinks, respects filesystem mount boundaries by default (`--cross-filesystems` to override), supports exact-name exclusions (`--exclude`), tracks hard links, and reports partial scans honestly when permission errors occur.
+- **Safe Filesystem Traversal (`scan`)**: Iterative traversal that never follows symlinks, respects filesystem mount boundaries by default (`--cross-filesystems` to override), supports exact-name exclusions (`--exclude`), tracks hard links, and reports partial scans honestly when permission errors occur.
 - **Storage Analysis (`analyze`, `largest`)**: Computes unique logical size (hard-link deduplicated by `(dev, ino)`) and apparent logical size, largest files and directories, and file extension distribution.
-- **Duplicate Detection (`duplicates`)**: Groups candidate files by exact byte length first to avoid unnecessary reads, then hashes candidates with streaming bounded-buffer BLAKE3 across a bounded worker pool (`--jobs`), supporting `Ctrl+C` cancellation and reporting files that change or disappear during hashing.
-- **Hybrid Interactive TUI (`tui`)**: 8-tab terminal interface (`1:Overview`, `2:Largest`, `3:Distribution`, `4:Duplicates`, `5:Errors`, `6:Config`, `7:History`, `8:Cleanup`) with treemap visualization, directory navigation, filtering, sorting, unit toggling, background scan cancellation, and safe cleanup confirmation.
+- **Duplicate Detection (`duplicates`)**: Groups candidate files by exact byte length first to avoid unnecessary reads, then hashes candidates with streaming bounded-buffer BLAKE3 across a bounded worker pool (`--jobs`), supporting `Ctrl-C` cancellation and reporting files that change or disappear during hashing.
+- **Hybrid Interactive TUI (`tui`)**: 8-tab terminal interface (`Overview`, `Largest`, `Distribution`, `Duplicates`, `Errors`, `Config`, `History`, `Cleanup`) with treemap visualization, directory navigation, filtering, sorting, unit toggling, background scan cancellation, and safe cleanup confirmation.
 - **Reports, History, and Comparison (`report`, `history`, `compare`)**:
   - Versioned JSON (`schema_version = 1`) and RFC-4180 CSV reports with atomic file replacement, explicit `--force` overwrite gating, and non-UTF-8 Unix path preservation.
   - Persistent scan history in `$XDG_DATA_HOME/disksage/history` (or `$HOME/.local/share/disksage/history`), with corruption isolation and retention pruning (100 records default).
@@ -23,19 +23,22 @@ A Linux-first disk-usage analyzer written in Rust with a scriptable CLI and a hy
 
 ## Requirements & Installation
 
-- **Rust**: `1.85` or newer (Edition `2024`). Primary verification toolchain: `1.95.0`; MSRV: `1.85.0`.
-- **Target platform**: Linux.
+- **Operating System**: Linux (`x86_64` verified; Windows and macOS are not tested).
+- **Rust Toolchain**: `1.85` or newer (Edition `2024`; verified on Rust `1.85.0` MSRV and Rust `1.95.0`).
+- **Build Dependencies**: Standard Rust toolchain (`cargo`, `rustc`) with no external C system library dependencies.
 
 Build from source:
 
 ```bash
 cargo build --release
+./target/release/disksage --version
 ```
 
-Install locally from the repository:
+Install locally from source:
 
 ```bash
 cargo install --path .
+disksage --help
 ```
 
 ## CLI Usage & Examples
@@ -77,7 +80,19 @@ disksage clean . --duplicates --execute --confirm
 disksage clean . --target ./stale.tmp --execute --permanent --confirm-permanent
 ```
 
+### Example Output
+
+```text
+$ disksage analyze ./fixtures --top 3
+Analysis complete (root: ./fixtures)
+  unique logical size: 7.40 MiB (7757421 B)
+  apparent logical size: 7.65 MiB (8019565 B)
+  files: 218, directories: 14, hard links deduplicated: 1
+```
+
 ## TUI Navigation
+
+The TUI adapts its tab bar automatically for narrow terminals (`1:Over`..`8:Clean` below 105 columns, full `1:Overview`..`8:Cleanup` at 105+ columns):
 
 - `1`–`8` / `Tab` / `Shift-Tab`: Switch between `Overview`, `Largest`, `Distribution`, `Duplicates`, `Errors`, `Config`, `History`, and `Cleanup`
 - `Up`/`Down` or `j`/`k`: Move cursor or scroll
@@ -103,11 +118,11 @@ disksage clean . --target ./stale.tmp --execute --permanent --confirm-permanent
 ## Safety & Known Limitations
 
 - **Path-based POSIX TOCTOU window**: Cleanup uses `std::fs` path-based operations (`rename`, `remove_file`) rather than raw `openat`/`unlinkat`/`renameat2` syscalls. Pre-execution identity revalidation and Linux trailing-symlink non-following mitigate file/symlink swaps, but a narrow race window remains if a parent directory is replaced concurrently.
-- **Cross-filesystem Trash**: Same-filesystem moves use atomic `rename`; cross-filesystem (`EXDEV`) moves copy, verify byte count and file identity, `sync_all`, and only then unlink the source. True multi-mount `EXDEV` behavior is verified by inspection and single-filesystem permission-failure tests (multi-mount fixtures require elevated mount privileges).
+- **Cross-filesystem Trash**: Same-filesystem moves use atomic `rename`; cross-filesystem (`EXDEV`) moves copy, verify byte count and file identity, `sync_all`, and only then unlink the source without ever silently falling back to permanent deletion.
 - **Reports & Privacy**: JSON reports and scan history store absolute paths, which may expose local directory names.
 - **Platform Scope**: DiskSage is designed and tested for Linux; Windows and macOS are not verified.
 
-## Verification Commands
+## Testing & Verification
 
 ```bash
 cargo fmt --check
@@ -116,3 +131,7 @@ cargo test --all-targets
 cargo clippy --all-targets --all-features -- -D warnings
 cargo doc --no-deps
 ```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`).
