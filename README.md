@@ -2,21 +2,22 @@
 
 A Linux-first disk-usage analyzer written in Rust.
 
-> **Project status:** Phase 2 (Filesystem traversal engine). Storage aggregation, largest-entry analysis, duplicate detection, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
+> **Project status:** Phase 3 (Storage aggregation and largest-entry analysis). Duplicate detection, parallel processing, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
 
-## Currently Implemented (Phases 0–2)
+## Currently Implemented (Phases 0–3)
 
-- `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`, and `scan <PATH> [--si] [--cross-filesystems]`.
-- Iterative filesystem traversal (`scanner::scan`) without following symbolic links (`SymlinkPolicy::NeverFollow`) and staying on the root filesystem by default (`MountPolicy::StayOnFilesystem`).
-- Entry classification for regular files, directories, symbolic links, broken symbolic links, and other entry types (FIFOs, sockets, device nodes), preserving non-UTF-8 Unix paths.
-- Non-fatal traversal error recording (permission denied, disappearing entries, metadata errors) with explicit `complete` vs. `partial` status and warnings on `stderr`.
-- Directory target validation (`ValidatedPath`) and deterministic exit codes:
-  - `0`: success
-  - `1`: I/O or runtime failure
-  - `2`: invalid CLI usage or arguments
-  - `3`: invalid or inaccessible target path
+- `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`:
+  - `scan <PATH> [--si] [--cross-filesystems]`
+  - `analyze <PATH> [--top <COUNT>] [--si] [--cross-filesystems]`
+  - `largest <PATH> [--top <COUNT>] [--si] [--cross-filesystems]`
+- Iterative filesystem traversal (`scanner::scan`) without following symbolic links (`SymlinkPolicy::NeverFollow`) and staying on the root filesystem by default (`MountPolicy::StayOnFilesystem`), preserving non-UTF-8 Unix paths.
+- Deterministic storage aggregation (`analyzer::analyze`):
+  - Unique logical size (hard-link deduplication by `(device_id, inode)`) and apparent logical size.
+  - Per-directory totals, file/directory counts, and incomplete-scan propagation to parent directories.
+  - Top-N largest files and largest directories with deterministic tie-breaking.
+  - Metadata/filename-based extension distribution (dotfiles, extensionless files, multi-extension names, case normalization).
 - Deterministic binary (base-1024) and decimal (base-1000) byte-size formatting and control-character-safe path display.
-- Unit and filesystem integration tests.
+- Deterministic exit codes (`0` success, `1` I/O failure, `2` CLI usage error, `3` invalid path).
 - Linux CI workflow for formatting, build, tests, Clippy, documentation, and MSRV (`1.85`).
 
 ## Requirements
@@ -29,9 +30,9 @@ A Linux-first disk-usage analyzer written in Rust.
 ```bash
 cargo build
 cargo run -- --help
-cargo run -- --version
 cargo run -- scan .
-cargo run -- scan . --si --cross-filesystems
+cargo run -- analyze . --top 10
+cargo run -- largest . --top 20
 ```
 
 ## Verification Commands

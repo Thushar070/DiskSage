@@ -1,5 +1,6 @@
 //! DiskSage CLI and domain foundation.
 
+pub mod analyzer;
 pub mod cli;
 pub mod domain;
 pub mod error;

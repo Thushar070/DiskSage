@@ -1,5 +1,7 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::analyzer::{AnalysisResult, SizeTotal};
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
 use crate::scanner::{ScanError, ScanResult};
 
@@ -90,6 +92,107 @@ pub fn format_scan_summary(options: &ScanOptions, result: &ScanResult) -> String
         stats.skipped_mount_boundaries,
         stats.errors,
     )
+}
+
+/// Formats a `SizeTotal`, marking overflow explicitly if it occurred.
+pub fn format_size_total(total: SizeTotal, system: UnitSystem) -> String {
+    let formatted = format_byte_size(total.bytes, system);
+    if total.overflowed {
+        format!("{formatted} (overflowed)")
+    } else {
+        formatted
+    }
+}
+
+/// Formats the full Phase 3 storage analysis summary for stdout.
+pub fn format_analysis_summary(options: &ScanOptions, analysis: &AnalysisResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Analysis {} (root: {})",
+        analysis.completeness.as_str(),
+        format_path_for_display(&analysis.root),
+    );
+    let _ = writeln!(
+        out,
+        "  unique logical size: {} ({} B)",
+        format_size_total(analysis.total_unique_size, options.unit_system),
+        analysis.total_unique_size.bytes.as_u64(),
+    );
+    let _ = writeln!(
+        out,
+        "  apparent logical size: {} ({} B)",
+        format_size_total(analysis.total_apparent_size, options.unit_system),
+        analysis.total_apparent_size.bytes.as_u64(),
+    );
+    let _ = writeln!(
+        out,
+        "  files: {}, directories: {}, hard links deduplicated: {}",
+        analysis.total_files, analysis.total_directories, analysis.hard_links_deduplicated,
+    );
+
+    append_largest_entries(&mut out, options, analysis);
+
+    let _ = writeln!(out, "Extension distribution:");
+    if analysis.distribution.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for ext in &analysis.distribution {
+            let _ = writeln!(
+                out,
+                "  {:<16} {:>6} files  {}",
+                ext.category,
+                ext.file_count,
+                format_size_total(ext.unique_size, options.unit_system),
+            );
+        }
+    }
+
+    out.trim_end().to_owned()
+}
+
+/// Formats the Phase 3 largest files and directories summary for stdout.
+pub fn format_largest_summary(options: &ScanOptions, analysis: &AnalysisResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Largest entries ({}, root: {})",
+        analysis.completeness.as_str(),
+        format_path_for_display(&analysis.root),
+    );
+    append_largest_entries(&mut out, options, analysis);
+    out.trim_end().to_owned()
+}
+
+fn append_largest_entries(out: &mut String, options: &ScanOptions, analysis: &AnalysisResult) {
+    let _ = writeln!(out, "Largest files:");
+    if analysis.largest_files.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for file in &analysis.largest_files {
+            let _ = writeln!(
+                out,
+                "  {:>12}  {}",
+                format_byte_size(file.logical_size, options.unit_system),
+                format_path_for_display(&file.path),
+            );
+        }
+    }
+
+    let _ = writeln!(out, "Largest directories:");
+    if analysis.largest_directories.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for dir in &analysis.largest_directories {
+            let _ = writeln!(
+                out,
+                "  {:>12}  {} [{}]",
+                format_size_total(dir.unique_size, options.unit_system),
+                format_path_for_display(&dir.path),
+                dir.completeness.as_str(),
+            );
+        }
+    }
 }
 
 /// Formats traversal errors for stderr without emitting raw control characters.

@@ -104,6 +104,31 @@ fn cli_scan_valid_directory_exits_zero() {
     assert!(si_stdout.contains("decimal (base-1000)"));
     assert!(si_stdout.contains("cross-filesystems"));
 
+    let analyze_output = Command::new(BIN)
+        .arg("analyze")
+        .arg(&dir)
+        .args(["--top", "5"])
+        .output()
+        .expect("failed to execute disksage analyze");
+    assert_eq!(analyze_output.status.code(), Some(0));
+    let analyze_stdout = String::from_utf8_lossy(&analyze_output.stdout);
+    assert!(analyze_stdout.contains("Analysis complete"));
+    assert!(analyze_stdout.contains("unique logical size: 3 B (3 B)"));
+    assert!(analyze_stdout.contains("Extension distribution:"));
+    assert!(analyze_output.stderr.is_empty());
+
+    let largest_output = Command::new(BIN)
+        .arg("largest")
+        .arg(&dir)
+        .args(["--top", "1"])
+        .output()
+        .expect("failed to execute disksage largest");
+    assert_eq!(largest_output.status.code(), Some(0));
+    let largest_stdout = String::from_utf8_lossy(&largest_output.stdout);
+    assert!(largest_stdout.contains("Largest entries (complete"));
+    assert!(largest_stdout.contains("sample.txt"));
+    assert!(largest_output.stderr.is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }
 

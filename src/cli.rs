@@ -6,9 +6,12 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 
+use crate::analyzer::{self, AnalysisOptions};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::error::AppError;
-use crate::format::{format_scan_errors, format_scan_summary};
+use crate::format::{
+    format_analysis_summary, format_largest_summary, format_scan_errors, format_scan_summary,
+};
 use crate::scanner;
 
 /// Top-level CLI definition for DiskSage.
@@ -27,8 +30,12 @@ pub struct Cli {
 /// Supported subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Validate a target directory and prepare scan options.
+    /// Traverse a target directory and report entry counts and completeness.
     Scan(ScanArgs),
+    /// Analyze directory totals, largest entries, and extension distribution.
+    Analyze(AnalyzeArgs),
+    /// List the largest files and directories under a target directory.
+    Largest(LargestArgs),
 }
 
 /// Arguments for the `scan` subcommand.
@@ -37,6 +44,46 @@ pub struct ScanArgs {
     /// Directory path to inspect.
     #[arg(value_name = "PATH")]
     pub path: PathBuf,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
+
+    /// Allow descending into subdirectories on different filesystems.
+    #[arg(long)]
+    pub cross_filesystems: bool,
+}
+
+/// Arguments for the `analyze` subcommand.
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// Directory path to analyze.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Maximum number of largest files and directories to display.
+    #[arg(long, default_value_t = 10, value_name = "COUNT")]
+    pub top: usize,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
+
+    /// Allow descending into subdirectories on different filesystems.
+    #[arg(long)]
+    pub cross_filesystems: bool,
+}
+
+/// Arguments for the `largest` subcommand.
+#[derive(Debug, Args)]
+pub struct LargestArgs {
+    /// Directory path to inspect.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Maximum number of largest files and directories to display.
+    #[arg(long, default_value_t = 20, value_name = "COUNT")]
+    pub top: usize,
 
     /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
     #[arg(long)]
@@ -89,35 +136,88 @@ fn handle_clap_error(
 fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), AppError> {
     match cli.command {
         Commands::Scan(args) => {
-            let root = ValidatedPath::directory(args.path)?;
-            let unit_system = if args.si {
-                UnitSystem::Decimal
-            } else {
-                UnitSystem::Binary
-            };
-            let mount_policy = if args.cross_filesystems {
-                MountPolicy::CrossFilesystems
-            } else {
-                MountPolicy::StayOnFilesystem
-            };
-            let options = ScanOptions::new(root, unit_system).with_mount_policy(mount_policy);
+            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
             let result = scanner::scan(&options)?;
-
-            writeln!(stdout, "{}", format_scan_summary(&options, &result)).map_err(|source| {
-                AppError::Io {
-                    operation: "write stdout",
-                    path: None,
-                    source,
-                }
-            })?;
-
-            if !result.errors.is_empty() {
-                let _ = write!(stderr, "{}", format_scan_errors(&result.errors));
-            }
-
-            Ok(())
+            write_output(
+                stdout,
+                stderr,
+                &format_scan_summary(&options, &result),
+                &result.errors,
+            )
+        }
+        Commands::Analyze(args) => {
+            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
+            let result = scanner::scan(&options)?;
+            let analysis = analyzer::analyze(
+                &result,
+                AnalysisOptions {
+                    top_n: args.top,
+                    ..Default::default()
+                },
+            );
+            write_output(
+                stdout,
+                stderr,
+                &format_analysis_summary(&options, &analysis),
+                &result.errors,
+            )
+        }
+        Commands::Largest(args) => {
+            let options = build_scan_options(args.path, args.si, args.cross_filesystems)?;
+            let result = scanner::scan(&options)?;
+            let analysis = analyzer::analyze(
+                &result,
+                AnalysisOptions {
+                    top_n: args.top,
+                    ..Default::default()
+                },
+            );
+            write_output(
+                stdout,
+                stderr,
+                &format_largest_summary(&options, &analysis),
+                &result.errors,
+            )
         }
     }
+}
+
+fn build_scan_options(
+    path: PathBuf,
+    si: bool,
+    cross_filesystems: bool,
+) -> Result<ScanOptions, AppError> {
+    let root = ValidatedPath::directory(path)?;
+    let unit_system = if si {
+        UnitSystem::Decimal
+    } else {
+        UnitSystem::Binary
+    };
+    let mount_policy = if cross_filesystems {
+        MountPolicy::CrossFilesystems
+    } else {
+        MountPolicy::StayOnFilesystem
+    };
+    Ok(ScanOptions::new(root, unit_system).with_mount_policy(mount_policy))
+}
+
+fn write_output(
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    summary: &str,
+    errors: &[scanner::ScanError],
+) -> Result<(), AppError> {
+    writeln!(stdout, "{summary}").map_err(|source| AppError::Io {
+        operation: "write stdout",
+        path: None,
+        source,
+    })?;
+
+    if !errors.is_empty() {
+        let _ = write!(stderr, "{}", format_scan_errors(errors));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

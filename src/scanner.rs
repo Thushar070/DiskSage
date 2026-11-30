@@ -36,6 +36,8 @@ pub struct ScanEntry {
     pub kind: EntryKind,
     pub logical_size: ByteSize,
     pub device_id: Option<u64>,
+    pub inode: Option<u64>,
+    pub link_count: Option<u64>,
 }
 
 /// Operation during which a filesystem traversal error occurred.
@@ -200,6 +202,7 @@ where
     }
 
     let root_dev = device_id(&root_meta);
+    let (root_ino, root_nlink) = inode_and_nlink(&root_meta);
     let mut entries = Vec::new();
     let mut errors = Vec::new();
     let mut stats = ScanStats::default();
@@ -210,6 +213,8 @@ where
         kind: EntryKind::Directory,
         logical_size: ByteSize::ZERO,
         device_id: root_dev,
+        inode: root_ino,
+        link_count: root_nlink,
     });
 
     let mut stack = vec![root_path.clone()];
@@ -257,6 +262,7 @@ where
             };
 
             let entry_dev = device_id(&meta);
+            let (entry_ino, entry_nlink) = inode_and_nlink(&meta);
             let (kind, logical_size) = classify_entry(&entry_path, &meta);
 
             stats.record_entry(kind);
@@ -265,6 +271,8 @@ where
                 kind,
                 logical_size,
                 device_id: entry_dev,
+                inode: entry_ino,
+                link_count: entry_nlink,
             });
 
             if kind == EntryKind::Directory {
@@ -323,6 +331,17 @@ fn device_id(meta: &Metadata) -> Option<u64> {
 #[cfg(not(unix))]
 fn device_id(_meta: &Metadata) -> Option<u64> {
     None
+}
+
+#[cfg(unix)]
+fn inode_and_nlink(meta: &Metadata) -> (Option<u64>, Option<u64>) {
+    use std::os::unix::fs::MetadataExt;
+    (Some(meta.ino()), Some(meta.nlink()))
+}
+
+#[cfg(not(unix))]
+fn inode_and_nlink(_meta: &Metadata) -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 #[cfg(test)]
