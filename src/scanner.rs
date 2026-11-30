@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::domain::{ByteSize, MountPolicy, ScanOptions};
@@ -182,9 +183,19 @@ pub fn scan(options: &ScanOptions) -> Result<ScanResult, AppError> {
 
 /// Traverses the validated root directory, invoking `on_progress` with total
 /// entries processed so far as traversal advances.
-pub fn scan_with_progress<P>(
+pub fn scan_with_progress<P>(options: &ScanOptions, on_progress: P) -> Result<ScanResult, AppError>
+where
+    P: FnMut(u64),
+{
+    let cancel = AtomicBool::new(false);
+    scan_with_progress_and_cancel(options, on_progress, &cancel)
+}
+
+/// Traverses the validated root directory with progress callbacks and cooperative cancellation.
+pub fn scan_with_progress_and_cancel<P>(
     options: &ScanOptions,
     mut on_progress: P,
+    cancel: &AtomicBool,
 ) -> Result<ScanResult, AppError>
 where
     P: FnMut(u64),
@@ -196,6 +207,7 @@ where
             _ => true,
         },
         &mut on_progress,
+        cancel,
     )
 }
 
@@ -208,13 +220,15 @@ where
     F: Fn(Option<u64>, Option<u64>) -> bool,
 {
     let mut noop = |_| {};
-    scan_internal(options, same_filesystem, &mut noop)
+    let cancel = AtomicBool::new(false);
+    scan_internal(options, same_filesystem, &mut noop, &cancel)
 }
 
 fn scan_internal<F, P>(
     options: &ScanOptions,
     same_filesystem: F,
     on_progress: &mut P,
+    cancel: &AtomicBool,
 ) -> Result<ScanResult, AppError>
 where
     F: Fn(Option<u64>, Option<u64>) -> bool,
@@ -258,6 +272,9 @@ where
     let mut stack = vec![root_path.clone()];
 
     while let Some(dir_path) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Cancelled);
+        }
         let read_dir = match fs::read_dir(&dir_path) {
             Ok(iter) => iter,
             Err(err) => {
@@ -272,6 +289,9 @@ where
         };
 
         for dir_entry_result in read_dir {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AppError::Cancelled);
+            }
             let dir_entry = match dir_entry_result {
                 Ok(entry) => entry,
                 Err(err) => {

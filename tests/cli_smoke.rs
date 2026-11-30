@@ -27,6 +27,7 @@ fn cli_help_and_subcommand_help_exit_zero() {
         &["analyze", "--help"][..],
         &["largest", "--help"][..],
         &["duplicates", "--help"][..],
+        &["tui", "--help"][..],
     ] {
         let output = Command::new(BIN)
             .args(args)
@@ -341,4 +342,21 @@ fn cli_duplicates_reports_groups_and_empty_case_cleanly() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn cli_tui_fails_cleanly_in_non_interactive_environment() {
+    let dir = unique_temp_dir("tui-non-tty");
+    let output = Command::new(BIN)
+        .arg("tui")
+        .arg(&dir)
+        .output()
+        .expect("execute disksage tui");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("interactive terminal required"));
+
+    let _ = fs::remove_dir_all(&dir);
 }

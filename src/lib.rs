@@ -7,3 +7,4 @@ pub mod duplicates;
 pub mod error;
 pub mod format;
 pub mod scanner;
+pub mod tui;

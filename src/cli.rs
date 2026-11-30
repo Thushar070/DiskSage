@@ -17,6 +17,7 @@ use crate::format::{
     format_scan_errors, format_scan_summary,
 };
 use crate::scanner;
+use crate::tui;
 
 /// Top-level CLI definition for DiskSage.
 #[derive(Debug, Parser)]
@@ -42,6 +43,8 @@ pub enum Commands {
     Largest(LargestArgs),
     /// Detect duplicate files by size pre-grouping and streaming BLAKE3 hashing.
     Duplicates(DuplicatesArgs),
+    /// Launch the hybrid interactive terminal user interface.
+    Tui(TuiArgs),
 }
 
 /// Common options shared by filesystem-scanning subcommands.
@@ -102,6 +105,35 @@ pub struct LargestArgs {
 pub struct DuplicatesArgs {
     #[command(flatten)]
     pub common: CommonScanArgs,
+
+    /// Maximum number of concurrent hashing workers (1..=32).
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..=(MAX_WORKERS_CAP as u64))
+    )]
+    pub jobs: Option<u64>,
+}
+
+/// Arguments for the `tui` subcommand.
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Directory path to explore (defaults to current directory).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
+
+    /// Allow descending into subdirectories on different filesystems.
+    #[arg(long)]
+    pub cross_filesystems: bool,
+
+    /// Exclude entries whose exact filename/dirname matches NAME (repeatable).
+    #[arg(long = "exclude", value_name = "NAME")]
+    pub excludes: Vec<OsString>,
 
     /// Maximum number of concurrent hashing workers (1..=32).
     #[arg(
@@ -257,6 +289,26 @@ fn dispatch(
                 return Err(AppError::Cancelled);
             }
             Ok(())
+        }
+        Commands::Tui(args) => {
+            let path = args.path.unwrap_or_else(|| PathBuf::from("."));
+            let unit_system = if args.si {
+                UnitSystem::Decimal
+            } else {
+                UnitSystem::Binary
+            };
+            let mount_policy = if args.cross_filesystems {
+                MountPolicy::CrossFilesystems
+            } else {
+                MountPolicy::StayOnFilesystem
+            };
+            tui::run_tui(
+                path,
+                unit_system,
+                mount_policy,
+                args.excludes,
+                args.jobs.map(|j| j as usize),
+            )
         }
     }
 }
