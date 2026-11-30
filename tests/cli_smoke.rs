@@ -76,6 +76,8 @@ fn cli_usage_errors_exit_two_on_stderr() {
 #[test]
 fn cli_scan_valid_directory_exits_zero() {
     let dir = unique_temp_dir("valid");
+    fs::write(dir.join("sample.txt"), b"abc").expect("write sample file");
+
     let output = Command::new(BIN)
         .arg("scan")
         .arg(&dir)
@@ -84,18 +86,23 @@ fn cli_scan_valid_directory_exits_zero() {
 
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Scan target validated"));
+    assert!(stdout.contains("Scan complete"));
+    assert!(stdout.contains("stay-on-filesystem"));
     assert!(stdout.contains("binary (base-1024)"));
+    assert!(stdout.contains("files: 1, dirs: 1"));
     assert!(output.stderr.is_empty());
 
     let si_output = Command::new(BIN)
         .arg("scan")
         .arg(&dir)
         .arg("--si")
+        .arg("--cross-filesystems")
         .output()
         .expect("failed to execute disksage binary");
     assert_eq!(si_output.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&si_output.stdout).contains("decimal (base-1000)"));
+    let si_stdout = String::from_utf8_lossy(&si_output.stdout);
+    assert!(si_stdout.contains("decimal (base-1000)"));
+    assert!(si_stdout.contains("cross-filesystems"));
 
     let _ = fs::remove_dir_all(&dir);
 }

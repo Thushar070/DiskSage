@@ -20,6 +20,25 @@ impl SymlinkPolicy {
     }
 }
 
+/// Policy for crossing filesystem mount boundaries during directory traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MountPolicy {
+    /// Stay on the same filesystem device as the scan root.
+    #[default]
+    StayOnFilesystem,
+    /// Allow descending into subdirectories mounted on different filesystems.
+    CrossFilesystems,
+}
+
+impl MountPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StayOnFilesystem => "stay-on-filesystem",
+            Self::CrossFilesystems => "cross-filesystems",
+        }
+    }
+}
+
 /// Unit convention used when formatting byte counts for human display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnitSystem {
@@ -145,6 +164,7 @@ fn classify_io_error(err: io::Error) -> PathValidationError {
 pub struct ScanOptions {
     pub root: ValidatedPath,
     pub symlink_policy: SymlinkPolicy,
+    pub mount_policy: MountPolicy,
     pub unit_system: UnitSystem,
 }
 
@@ -153,8 +173,14 @@ impl ScanOptions {
         Self {
             root,
             symlink_policy: SymlinkPolicy::NeverFollow,
+            mount_policy: MountPolicy::StayOnFilesystem,
             unit_system,
         }
+    }
+
+    pub fn with_mount_policy(mut self, mount_policy: MountPolicy) -> Self {
+        self.mount_policy = mount_policy;
+        self
     }
 }
 

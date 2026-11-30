@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 
-use crate::domain::{ScanOptions, UnitSystem, ValidatedPath};
+use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::error::AppError;
-use crate::format::format_scan_plan;
+use crate::format::{format_scan_errors, format_scan_summary};
+use crate::scanner;
 
 /// Top-level CLI definition for DiskSage.
 #[derive(Debug, Parser)]
@@ -40,6 +41,10 @@ pub struct ScanArgs {
     /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
     #[arg(long)]
     pub si: bool,
+
+    /// Allow descending into subdirectories on different filesystems.
+    #[arg(long)]
+    pub cross_filesystems: bool,
 }
 
 /// Parses CLI arguments, dispatches the command, and maps errors to exit codes.
@@ -52,7 +57,7 @@ where
         Err(err) => return handle_clap_error(err, stdout, stderr),
     };
 
-    match dispatch(cli, stdout) {
+    match dispatch(cli, stdout, stderr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -81,7 +86,7 @@ fn handle_clap_error(
     }
 }
 
-fn dispatch(cli: Cli, stdout: &mut impl Write) -> Result<(), AppError> {
+fn dispatch(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), AppError> {
     match cli.command {
         Commands::Scan(args) => {
             let root = ValidatedPath::directory(args.path)?;
@@ -90,12 +95,27 @@ fn dispatch(cli: Cli, stdout: &mut impl Write) -> Result<(), AppError> {
             } else {
                 UnitSystem::Binary
             };
-            let options = ScanOptions::new(root, unit_system);
-            writeln!(stdout, "{}", format_scan_plan(&options)).map_err(|source| AppError::Io {
-                operation: "write stdout",
-                path: None,
-                source,
-            })
+            let mount_policy = if args.cross_filesystems {
+                MountPolicy::CrossFilesystems
+            } else {
+                MountPolicy::StayOnFilesystem
+            };
+            let options = ScanOptions::new(root, unit_system).with_mount_policy(mount_policy);
+            let result = scanner::scan(&options)?;
+
+            writeln!(stdout, "{}", format_scan_summary(&options, &result)).map_err(|source| {
+                AppError::Io {
+                    operation: "write stdout",
+                    path: None,
+                    source,
+                }
+            })?;
+
+            if !result.errors.is_empty() {
+                let _ = write!(stderr, "{}", format_scan_errors(&result.errors));
+            }
+
+            Ok(())
         }
     }
 }

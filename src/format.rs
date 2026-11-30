@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
+use crate::scanner::{ScanError, ScanResult};
 
 const BINARY_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
 const DECIMAL_UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB", "EB"];
@@ -65,14 +66,41 @@ pub fn format_path_for_display(path: &Path) -> String {
     sanitized
 }
 
-/// Formats the Phase 1 `scan` command configuration summary.
-pub fn format_scan_plan(options: &ScanOptions) -> String {
+/// Formats the Phase 2 filesystem traversal summary for stdout.
+pub fn format_scan_summary(options: &ScanOptions, result: &ScanResult) -> String {
+    let stats = &result.stats;
     format!(
-        "Scan target validated (Phase 1 foundation; traversal not yet implemented)\n  root: {}\n  symlinks: {}\n  units: {}",
+        "Scan {} ({})\n  root: {}\n  symlinks: {}\n  mounts: {}\n  units: {}\n  entries: {} (files: {}, dirs: {}, symlinks: {}, broken: {}, other: {})\n  skipped mounts: {}\n  errors: {}",
+        stats.completeness().as_str(),
+        if stats.errors == 0 {
+            "all discovered entries inspected"
+        } else {
+            "some entries could not be inspected"
+        },
         format_path_for_display(options.root.as_path()),
         options.symlink_policy.as_str(),
+        options.mount_policy.as_str(),
         options.unit_system.as_str(),
+        stats.entries_processed,
+        stats.files,
+        stats.directories,
+        stats.symlinks,
+        stats.broken_symlinks,
+        stats.other_entries,
+        stats.skipped_mount_boundaries,
+        stats.errors,
     )
+}
+
+/// Formats traversal errors for stderr without emitting raw control characters.
+pub fn format_scan_errors(errors: &[ScanError]) -> String {
+    let mut out = String::new();
+    for err in errors {
+        out.push_str("warning: ");
+        out.push_str(&err.to_string());
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]

@@ -2,20 +2,21 @@
 
 A Linux-first disk-usage analyzer written in Rust.
 
-> **Project status:** Phase 1 (CLI and domain foundation). Filesystem traversal, storage aggregation, duplicate detection, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
+> **Project status:** Phase 2 (Filesystem traversal engine). Storage aggregation, largest-entry analysis, duplicate detection, reports, cleanup, and the interactive TUI are planned for later phases and are not yet implemented.
 
-## Currently Implemented (Phase 1)
+## Currently Implemented (Phases 0–2)
 
-- `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`, and `scan <PATH> [--si]`.
-- Directory target validation (`ValidatedPath`) preserving non-UTF-8 Unix paths and rejecting empty, missing, broken-symlink, or non-directory paths.
-- Core domain types (`ByteSize`, `SymlinkPolicy::NeverFollow`, `UnitSystem`, `ScanOptions`).
-- Structured error handling (`AppError`) and deterministic exit codes:
+- `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`, and `scan <PATH> [--si] [--cross-filesystems]`.
+- Iterative filesystem traversal (`scanner::scan`) without following symbolic links (`SymlinkPolicy::NeverFollow`) and staying on the root filesystem by default (`MountPolicy::StayOnFilesystem`).
+- Entry classification for regular files, directories, symbolic links, broken symbolic links, and other entry types (FIFOs, sockets, device nodes), preserving non-UTF-8 Unix paths.
+- Non-fatal traversal error recording (permission denied, disappearing entries, metadata errors) with explicit `complete` vs. `partial` status and warnings on `stderr`.
+- Directory target validation (`ValidatedPath`) and deterministic exit codes:
   - `0`: success
   - `1`: I/O or runtime failure
   - `2`: invalid CLI usage or arguments
   - `3`: invalid or inaccessible target path
 - Deterministic binary (base-1024) and decimal (base-1000) byte-size formatting and control-character-safe path display.
-- Unit and CLI integration smoke tests.
+- Unit and filesystem integration tests.
 - Linux CI workflow for formatting, build, tests, Clippy, documentation, and MSRV (`1.85`).
 
 ## Requirements
@@ -30,7 +31,7 @@ cargo build
 cargo run -- --help
 cargo run -- --version
 cargo run -- scan .
-cargo run -- scan . --si
+cargo run -- scan . --si --cross-filesystems
 ```
 
 ## Verification Commands
