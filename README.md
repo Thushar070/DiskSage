@@ -2,9 +2,9 @@
 
 A Linux-first disk-usage analyzer written in Rust.
 
-> **Project status:** Phase 7 (Hybrid interactive TUI). Reports, scan history, comparison, and safe cleanup are planned for later phases and are not yet implemented.
+> **Project status:** Phase 8 (Reports, history, and comparison). Safe cleanup and hardening/release-candidate preparation are planned for Phases 9–10 and are not yet implemented.
 
-## Currently Implemented (Phases 0–7)
+## Currently Implemented (Phases 0–8)
 
 - `disksage` CLI with `clap` argument parsing, `--help` / `-h`, `--version` / `-V`:
   - `scan <PATH> [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
@@ -12,12 +12,13 @@ A Linux-first disk-usage analyzer written in Rust.
   - `largest <PATH> [--top <COUNT>] [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
   - `duplicates <PATH> [--jobs <COUNT>] [--si] [--cross-filesystems] [--exclude <NAME>]... [--quiet]`
   - `tui [PATH] [--jobs <COUNT>] [--si] [--cross-filesystems] [--exclude <NAME>]...`
-- Hybrid interactive TUI (`disksage tui [PATH]`):
-  - Directory tree navigation, direct-children treemap, details panel, storage distribution, largest entries, duplicate groups, error viewer, and live scan configuration.
-  - Non-blocking background scan with cooperative cancellation (`c` / `Ctrl-C`) and RAII/panic-safe terminal restoration.
-  - Rejects non-interactive terminals cleanly without emitting escape sequences.
-- Iterative filesystem traversal (`scanner::scan`), deterministic storage aggregation (`analyzer::analyze`), and bounded parallel BLAKE3 duplicate detection (`duplicates::find_duplicates_parallel`) with `Ctrl-C` cancellation.
-- Deterministic exit codes (`0` success, `1` I/O or terminal failure, `2` CLI usage error, `3` invalid path, `130` cancelled by `SIGINT`).
+  - `report <PATH> --format <json|csv> --output <FILE> [--force] [--save-history] [--history-dir <DIR>] [--with-duplicates]`
+  - `history [--history-dir <DIR>] [--show <ID>] [--si]`
+  - `compare <REPORT_A> <REPORT_B> [--history-dir <DIR>] [--si]`
+- Versioned JSON (`schema_version = 1`) and RFC-4180 CSV reports with atomic file replacement, explicit `--force` overwrite gating, and non-UTF-8 Unix path preservation.
+- Persistent scan history in `$XDG_DATA_HOME/disksage/history` (or `$HOME/.local/share/disksage/history`), with corruption reporting and retention pruning.
+- Historical comparison (`compare`) validating schema compatibility and surfacing root/configuration/completeness warnings.
+- Hybrid interactive TUI including `7:History` tab for browsing and comparing saved scans.
 - Linux CI workflow for formatting, build, tests, Clippy, documentation, and MSRV (`1.85`).
 
 ## Requirements
@@ -32,8 +33,9 @@ cargo build --release
 cargo run -- --help
 cargo run -- scan .
 cargo run -- analyze . --top 10 --exclude target --exclude .git
-cargo run -- largest . --top 20
 cargo run -- duplicates . --jobs 4 --exclude target --exclude .git
+cargo run -- report . --format json --output report.json --save-history --exclude target --exclude .git
+cargo run -- history
 cargo run -- tui .
 ```
 

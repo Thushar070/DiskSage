@@ -10,6 +10,8 @@ use crate::analyzer::{AnalysisResult, DirectoryAggregate};
 use crate::domain::{ByteSize, MountPolicy, UnitSystem};
 use crate::duplicates::{DuplicateReport, ParallelConfig};
 use crate::format::format_path_for_display;
+use crate::reports::compare::ComparisonResult;
+use crate::reports::history::{HistoryEntry, HistoryIssue};
 use crate::scanner::{EntryKind, ScanCompleteness, ScanEntry, ScanResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,16 +22,18 @@ pub enum Tab {
     Duplicates,
     Errors,
     Config,
+    History,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Overview,
         Tab::Largest,
         Tab::Distribution,
         Tab::Duplicates,
         Tab::Errors,
         Tab::Config,
+        Tab::History,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +44,7 @@ impl Tab {
             Self::Duplicates => "4:Duplicates",
             Self::Errors => "5:Errors",
             Self::Config => "6:Config",
+            Self::History => "7:History",
         }
     }
 
@@ -141,6 +146,8 @@ pub enum TuiAction {
     Quit,
     StartScan,
     CancelScan,
+    RefreshHistory,
+    CompareHistory { older_id: String, newer_id: String },
 }
 
 /// Pure application state for the hybrid TUI.
@@ -160,6 +167,12 @@ pub struct TuiAppState {
     pub tree_selected: usize,
     pub list_scroll: usize,
     pub data: Option<TuiScanData>,
+    pub history_records: Vec<HistoryEntry>,
+    pub history_issues: Vec<HistoryIssue>,
+    pub history_selected: usize,
+    pub history_baseline_id: Option<String>,
+    pub history_comparison: Option<ComparisonResult>,
+    pub history_error: Option<String>,
     children_index: HashMap<PathBuf, Vec<TreeChild>>,
 }
 
@@ -189,6 +202,12 @@ impl TuiAppState {
             tree_selected: 0,
             list_scroll: 0,
             data: None,
+            history_records: Vec::new(),
+            history_issues: Vec::new(),
+            history_selected: 0,
+            history_baseline_id: None,
+            history_comparison: None,
+            history_error: None,
             children_index: HashMap::new(),
         }
     }
@@ -341,10 +360,30 @@ impl TuiAppState {
             KeyCode::Char('4') => self.switch_tab(Tab::Duplicates),
             KeyCode::Char('5') => self.switch_tab(Tab::Errors),
             KeyCode::Char('6') => self.switch_tab(Tab::Config),
+            KeyCode::Char('7') => self.switch_tab(Tab::History),
             KeyCode::Tab => self.switch_tab(self.tab.next()),
             KeyCode::BackTab => self.switch_tab(self.tab.prev()),
             KeyCode::Char('c') if matches!(self.status, ScanStatus::Scanning { .. }) => {
                 TuiAction::CancelScan
+            }
+            KeyCode::Char('r') if self.tab == Tab::History => TuiAction::RefreshHistory,
+            KeyCode::Char(' ') if self.tab == Tab::History => {
+                if let Some(rec) = self.history_records.get(self.history_selected) {
+                    self.history_baseline_id = Some(rec.id.clone());
+                }
+                TuiAction::None
+            }
+            KeyCode::Enter if self.tab == Tab::History => {
+                if let (Some(base), Some(target)) = (
+                    &self.history_baseline_id,
+                    self.history_records.get(self.history_selected),
+                ) {
+                    return TuiAction::CompareHistory {
+                        older_id: base.clone(),
+                        newer_id: target.id.clone(),
+                    };
+                }
+                TuiAction::None
             }
             KeyCode::Char('r' | 's') => TuiAction::StartScan,
             KeyCode::Char('/') if self.tab == Tab::Overview => {
@@ -407,7 +446,11 @@ impl TuiAppState {
     fn switch_tab(&mut self, tab: Tab) -> TuiAction {
         self.tab = tab;
         self.list_scroll = 0;
-        TuiAction::None
+        if tab == Tab::History && self.history_records.is_empty() && self.history_error.is_none() {
+            TuiAction::RefreshHistory
+        } else {
+            TuiAction::None
+        }
     }
 
     fn move_selection_down(&mut self) {
@@ -415,6 +458,11 @@ impl TuiAppState {
             let len = self.visible_children().len();
             if len > 0 && self.tree_selected + 1 < len {
                 self.tree_selected += 1;
+            }
+        } else if self.tab == Tab::History {
+            let len = self.history_records.len();
+            if len > 0 && self.history_selected + 1 < len {
+                self.history_selected += 1;
             }
         } else {
             self.list_scroll = self.list_scroll.saturating_add(1);
@@ -424,6 +472,8 @@ impl TuiAppState {
     fn move_selection_up(&mut self) {
         if self.tab == Tab::Overview {
             self.tree_selected = self.tree_selected.saturating_sub(1);
+        } else if self.tab == Tab::History {
+            self.history_selected = self.history_selected.saturating_sub(1);
         } else {
             self.list_scroll = self.list_scroll.saturating_sub(1);
         }

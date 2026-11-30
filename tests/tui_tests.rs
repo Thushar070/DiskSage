@@ -105,6 +105,10 @@ fn tui_state_navigation_filtering_sorting_and_config_editing() {
     // Tab switching and Config editing
     state.handle_key(key(KeyCode::Char('6')));
     assert_eq!(state.tab, Tab::Config);
+    state.handle_key(key(KeyCode::Char('7')));
+    assert_eq!(state.tab, Tab::History);
+    state.handle_key(key(KeyCode::Char('6')));
+    assert_eq!(state.tab, Tab::Config);
     state.handle_key(key(KeyCode::Char('m')));
     assert_eq!(state.mount_policy, MountPolicy::CrossFilesystems);
     state.handle_key(key(KeyCode::Char('u')));

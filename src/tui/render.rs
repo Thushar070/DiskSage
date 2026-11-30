@@ -5,7 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::format::{
-    format_byte_size, format_duration, format_path_for_display, format_size_total,
+    format_byte_size, format_duration, format_path_for_display, format_signed_bytes_delta,
+    format_size_total,
 };
 use crate::scanner::EntryKind;
 use crate::tui::state::{InputMode, ScanStatus, Tab, TuiAppState};
@@ -39,6 +40,7 @@ pub fn draw(frame: &mut Frame, state: &TuiAppState) {
         Tab::Duplicates => render_duplicates(frame, chunks[2], state),
         Tab::Errors => render_errors(frame, chunks[2], state),
         Tab::Config => render_config(frame, chunks[2], state),
+        Tab::History => render_history(frame, chunks[2], state),
     }
 
     render_footer(frame, chunks[3], state);
@@ -465,6 +467,94 @@ fn render_config(frame: &mut Frame, area: Rect, state: &TuiAppState) {
     frame.render_widget(panel, area);
 }
 
+fn render_history(frame: &mut Frame, area: Rect, state: &TuiAppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    let mut list_lines = Vec::new();
+    if let Some(err) = &state.history_error {
+        list_lines.push(Line::from(format!("History error: {err}")));
+    } else if state.history_records.is_empty() {
+        list_lines.push(Line::from(
+            "No saved history records. Use 'disksage report --save-history' to record scans.",
+        ));
+    } else {
+        for (idx, rec) in state.history_records.iter().enumerate() {
+            let sel = if idx == state.history_selected {
+                ">"
+            } else {
+                " "
+            };
+            let base = if state.history_baseline_id.as_deref() == Some(rec.id.as_str()) {
+                "[A]"
+            } else {
+                "   "
+            };
+            list_lines.push(Line::from(format!(
+                "{sel}{base} {} [{}] {} ({})",
+                rec.id,
+                rec.completeness,
+                format_byte_size(
+                    crate::domain::ByteSize::new(rec.unique_logical_bytes),
+                    state.unit_system
+                ),
+                rec.root_display,
+            )));
+        }
+    }
+    for issue in &state.history_issues {
+        list_lines.push(Line::from(format!(
+            "[corrupt] {}: {}",
+            issue.file_name, issue.message
+        )));
+    }
+    let top_panel =
+        Paragraph::new(list_lines)
+            .block(Block::default().borders(Borders::ALL).title(
+                "Scan History (Space: mark [A], Enter: compare [A] vs selected, r: refresh)",
+            ))
+            .wrap(Wrap { trim: true });
+    frame.render_widget(top_panel, rows[0]);
+
+    let mut cmp_lines = Vec::new();
+    if let Some(cmp) = &state.history_comparison {
+        cmp_lines.push(Line::from(format!(
+            "A: {} (ts={}) -> B: {} (ts={})",
+            cmp.older_root, cmp.older_timestamp, cmp.newer_root, cmp.newer_timestamp
+        )));
+        for w in &cmp.warnings {
+            cmp_lines.push(Line::from(format!("warning: {w}")));
+        }
+        cmp_lines.push(Line::from(format!(
+            "unique delta: {} | apparent delta: {} | files: {:+} | dirs: {:+}",
+            format_signed_bytes_delta(cmp.unique_bytes_delta, state.unit_system),
+            format_signed_bytes_delta(cmp.apparent_bytes_delta, state.unit_system),
+            cmp.files_delta,
+            cmp.directories_delta,
+        )));
+        cmp_lines.push(Line::from(format!(
+            "directories: +{} added, -{} removed, ~{} changed",
+            cmp.added_directories.len(),
+            cmp.removed_directories.len(),
+            cmp.changed_directories.len(),
+        )));
+    } else {
+        cmp_lines.push(Line::from(
+            "Select a baseline with Space, move to another scan, and press Enter to compare.",
+        ));
+    }
+    let bottom_panel = Paragraph::new(cmp_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Comparison Summary"),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(bottom_panel, rows[1]);
+}
+
 fn render_scrollable_lines(
     frame: &mut Frame,
     area: Rect,
@@ -489,7 +579,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiAppState) {
             format!("Path: {}_  (Enter to scan, Esc to cancel)", state.path_input)
         }
         InputMode::Normal => {
-            "q:Quit  Tab/1-6:View  j/k:Move  Enter/h:Dir  /:Filter  o:Sort  u:Units  s:Scan  c:Cancel  ?:Help"
+            "q:Quit  Tab/1-7:View  j/k:Move  Enter/h:Dir  /:Filter  o:Sort  u:Units  s:Scan  c:Cancel  ?:Help"
                 .to_owned()
         }
     };

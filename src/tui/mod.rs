@@ -17,6 +17,8 @@ use crate::analyzer::{AnalysisOptions, analyze};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::duplicates::{ParallelConfig, find_duplicates_parallel_with_cancel};
 use crate::error::AppError;
+use crate::reports::compare::compare_reports;
+use crate::reports::history::HistoryStore;
 use crate::scanner::scan_with_progress_and_cancel;
 use crate::tui::state::{ScanStatus, TuiAction, TuiAppState, TuiScanData};
 use crate::tui::terminal::{TerminalGuard, restore_terminal_on_panic};
@@ -139,6 +141,10 @@ fn event_loop(
                     }
                     *active_scan = start_background_scan(state);
                 }
+                TuiAction::RefreshHistory => refresh_history(state),
+                TuiAction::CompareHistory { older_id, newer_id } => {
+                    compare_history_entries(state, &older_id, &newer_id);
+                }
                 TuiAction::None => {}
             },
             Event::Resize(_, _) => {}
@@ -254,4 +260,35 @@ fn start_background_scan(state: &mut TuiAppState) -> Option<ActiveScan> {
         started,
         handle: Some(handle),
     })
+}
+
+fn refresh_history(state: &mut TuiAppState) {
+    match HistoryStore::open_default().and_then(|store| store.list()) {
+        Ok(listing) => {
+            state.history_records = listing.records;
+            state.history_issues = listing.issues;
+            state.history_selected = 0;
+            state.history_error = None;
+        }
+        Err(err) => {
+            state.history_error = Some(err.to_string());
+        }
+    }
+}
+
+fn compare_history_entries(state: &mut TuiAppState, older_id: &str, newer_id: &str) {
+    let result = HistoryStore::open_default().and_then(|store| {
+        let older = store.load(older_id)?;
+        let newer = store.load(newer_id)?;
+        compare_reports(&older, &newer)
+    });
+    match result {
+        Ok(cmp) => {
+            state.history_comparison = Some(cmp);
+            state.history_error = None;
+        }
+        Err(err) => {
+            state.history_error = Some(err.to_string());
+        }
+    }
 }

@@ -28,6 +28,9 @@ fn cli_help_and_subcommand_help_exit_zero() {
         &["largest", "--help"][..],
         &["duplicates", "--help"][..],
         &["tui", "--help"][..],
+        &["report", "--help"][..],
+        &["history", "--help"][..],
+        &["compare", "--help"][..],
     ] {
         let output = Command::new(BIN)
             .args(args)
@@ -357,6 +360,92 @@ fn cli_tui_fails_cleanly_in_non_interactive_environment() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("interactive terminal required"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_report_history_and_compare_end_to_end() {
+    let dir = unique_temp_dir("rep-hist-cli");
+    let target = dir.join("data");
+    let hist_dir = dir.join("history");
+    fs::create_dir(&target).expect("create target");
+    fs::write(target.join("a.txt"), vec![1u8; 100]).expect("write a");
+
+    let json_path = dir.join("rep1.json");
+    let csv_path = dir.join("rep1.csv");
+
+    let rep1_out = Command::new(BIN)
+        .arg("report")
+        .arg(&target)
+        .args([
+            "--format",
+            "json",
+            "--output",
+            json_path.to_str().unwrap(),
+            "--save-history",
+            "--history-dir",
+            hist_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("execute report json");
+    assert_eq!(rep1_out.status.code(), Some(0));
+    assert!(json_path.exists());
+
+    let csv_out = Command::new(BIN)
+        .arg("report")
+        .arg(&target)
+        .args(["--format", "csv", "--output", csv_path.to_str().unwrap()])
+        .output()
+        .expect("execute report csv");
+    assert_eq!(csv_out.status.code(), Some(0));
+    assert!(csv_path.exists());
+
+    // Overwrite without --force fails
+    let overwrite_fail = Command::new(BIN)
+        .arg("report")
+        .arg(&target)
+        .args(["--format", "json", "--output", json_path.to_str().unwrap()])
+        .output()
+        .expect("execute report overwrite");
+    assert_eq!(overwrite_fail.status.code(), Some(1));
+
+    // Mutate target and export second report
+    fs::write(target.join("b.txt"), vec![2u8; 250]).expect("write b");
+    let json_path2 = dir.join("rep2.json");
+    let rep2_out = Command::new(BIN)
+        .arg("report")
+        .arg(&target)
+        .args([
+            "--format",
+            "json",
+            "--output",
+            json_path2.to_str().unwrap(),
+            "--save-history",
+            "--history-dir",
+            hist_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("execute report2 json");
+    assert_eq!(rep2_out.status.code(), Some(0));
+
+    let hist_out = Command::new(BIN)
+        .args(["history", "--history-dir", hist_dir.to_str().unwrap()])
+        .output()
+        .expect("execute history");
+    assert_eq!(hist_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&hist_out.stdout).contains("Scan history (2 records):"));
+
+    let cmp_out = Command::new(BIN)
+        .arg("compare")
+        .arg(&json_path)
+        .arg(&json_path2)
+        .output()
+        .expect("execute compare");
+    assert_eq!(cmp_out.status.code(), Some(0));
+    let cmp_stdout = String::from_utf8_lossy(&cmp_out.stdout);
+    assert!(cmp_stdout.contains("unique size delta: +250 B (+250 B)"));
+    assert!(cmp_stdout.contains("files delta: +1"));
 
     let _ = fs::remove_dir_all(&dir);
 }

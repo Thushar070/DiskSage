@@ -5,6 +5,9 @@ use std::time::Duration;
 use crate::analyzer::{AnalysisResult, SizeTotal};
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
 use crate::duplicates::{DuplicateError, DuplicateReport};
+use crate::reports::ReportModel;
+use crate::reports::compare::ComparisonResult;
+use crate::reports::history::HistoryListing;
 use crate::scanner::{ScanError, ScanResult};
 
 const BINARY_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -294,6 +297,117 @@ pub fn format_duplicates_report(options: &ScanOptions, report: &DuplicateReport)
         }
     }
 
+    out.trim_end().to_owned()
+}
+
+/// Formats a signed byte delta using the selected `UnitSystem`.
+pub fn format_signed_bytes_delta(delta: i128, system: UnitSystem) -> String {
+    if delta == 0 {
+        return "0 B".to_owned();
+    }
+    let sign = if delta > 0 { "+" } else { "-" };
+    let abs = delta.unsigned_abs();
+    let clamped = abs.min(u64::MAX as u128) as u64;
+    format!("{sign}{}", format_byte_size(ByteSize::new(clamped), system))
+}
+
+/// Formats a `HistoryListing` for CLI stdout.
+pub fn format_history_listing(listing: &HistoryListing, system: UnitSystem) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Scan history ({} records):", listing.records.len());
+    if listing.records.is_empty() {
+        let _ = writeln!(out, "  (no saved history records)");
+    } else {
+        for rec in &listing.records {
+            let _ = writeln!(
+                out,
+                "  {}  [{}]  ts={}  {}  files={} dirs={}  root={}",
+                rec.id,
+                rec.completeness,
+                rec.generated_at_unix_secs,
+                format_byte_size(ByteSize::new(rec.unique_logical_bytes), system),
+                rec.total_files,
+                rec.total_directories,
+                rec.root_display,
+            );
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a single stored `ReportModel` summary for `history --show`.
+pub fn format_stored_report_summary(report: &ReportModel, system: UnitSystem) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Report (schema v{}, {}, ts={})",
+        report.schema_version, report.completeness, report.generated_at_unix_secs
+    );
+    let _ = writeln!(out, "  root: {}", report.root.display);
+    let _ = writeln!(
+        out,
+        "  unique logical size: {} ({} B)",
+        format_byte_size(ByteSize::new(report.summary.unique_logical_bytes), system),
+        report.summary.unique_logical_bytes
+    );
+    let _ = writeln!(
+        out,
+        "  apparent logical size: {} ({} B)",
+        format_byte_size(ByteSize::new(report.summary.apparent_logical_bytes), system),
+        report.summary.apparent_logical_bytes
+    );
+    let _ = writeln!(
+        out,
+        "  files: {}, directories: {}, errors: {}",
+        report.summary.total_files, report.summary.total_directories, report.summary.error_count
+    );
+    out.trim_end().to_owned()
+}
+
+/// Formats a `ComparisonResult` for CLI stdout.
+pub fn format_comparison(cmp: &ComparisonResult, system: UnitSystem) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Comparison:\n  A (older): {} (ts={})\n  B (newer): {} (ts={})",
+        cmp.older_root, cmp.older_timestamp, cmp.newer_root, cmp.newer_timestamp
+    );
+    for w in &cmp.warnings {
+        let _ = writeln!(out, "  warning: {w}");
+    }
+    let _ = writeln!(
+        out,
+        "  unique size delta: {} ({:+} B)",
+        format_signed_bytes_delta(cmp.unique_bytes_delta, system),
+        cmp.unique_bytes_delta
+    );
+    let _ = writeln!(
+        out,
+        "  apparent size delta: {} ({:+} B)",
+        format_signed_bytes_delta(cmp.apparent_bytes_delta, system),
+        cmp.apparent_bytes_delta
+    );
+    let _ = writeln!(
+        out,
+        "  files delta: {:+}, directories delta: {:+}",
+        cmp.files_delta, cmp.directories_delta
+    );
+    let _ = writeln!(
+        out,
+        "  directories: +{} added, -{} removed, ~{} changed",
+        cmp.added_directories.len(),
+        cmp.removed_directories.len(),
+        cmp.changed_directories.len()
+    );
+    for d in cmp.changed_directories.iter().take(10) {
+        let _ = writeln!(
+            out,
+            "    ~ {} ({}, {:+} files)",
+            d.path,
+            format_signed_bytes_delta(d.unique_bytes_delta, system),
+            d.files_delta
+        );
+    }
     out.trim_end().to_owned()
 }
 

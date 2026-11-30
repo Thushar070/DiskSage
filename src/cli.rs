@@ -1,21 +1,27 @@
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use clap::error::ErrorKind;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::analyzer::{self, AnalysisOptions};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
 use crate::duplicates::{self, MAX_WORKERS_CAP, ParallelConfig};
 use crate::error::AppError;
 use crate::format::{
-    format_analysis_summary, format_duplicates_report, format_duration, format_largest_summary,
-    format_scan_errors, format_scan_summary,
+    format_analysis_summary, format_comparison, format_duplicates_report, format_duration,
+    format_history_listing, format_largest_summary, format_path_for_display, format_scan_errors,
+    format_scan_summary, format_stored_report_summary,
 };
+use crate::reports::compare::compare_reports;
+use crate::reports::csv_export::to_csv_bytes;
+use crate::reports::history::HistoryStore;
+use crate::reports::json::{read_json_report, to_json_bytes};
+use crate::reports::{ReportFormat, ReportModel, write_report_atomically};
 use crate::scanner;
 use crate::tui;
 
@@ -45,6 +51,12 @@ pub enum Commands {
     Duplicates(DuplicatesArgs),
     /// Launch the hybrid interactive terminal user interface.
     Tui(TuiArgs),
+    /// Export scan and analysis results as a JSON or CSV report.
+    Report(ReportArgs),
+    /// List or inspect saved scan history records.
+    History(HistoryArgs),
+    /// Compare two saved JSON reports or history records.
+    Compare(CompareArgs),
 }
 
 /// Common options shared by filesystem-scanning subcommands.
@@ -143,6 +155,84 @@ pub struct TuiArgs {
         value_parser = clap::value_parser!(u64).range(1..=(MAX_WORKERS_CAP as u64))
     )]
     pub jobs: Option<u64>,
+}
+
+/// Output format for `disksage report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliReportFormat {
+    Json,
+    Csv,
+}
+
+/// Arguments for the `report` subcommand.
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    #[command(flatten)]
+    pub common: CommonScanArgs,
+
+    /// Output format (`json` or `csv`).
+    #[arg(long, value_enum)]
+    pub format: CliReportFormat,
+
+    /// Output file path.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: PathBuf,
+
+    /// Allow overwriting an existing output file.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Maximum number of largest files and directories to include.
+    #[arg(long, default_value_t = 20, value_name = "COUNT")]
+    pub top: usize,
+
+    /// Include duplicate-file detection in the exported report.
+    #[arg(long)]
+    pub with_duplicates: bool,
+
+    /// Also save the generated JSON report to scan history.
+    #[arg(long)]
+    pub save_history: bool,
+
+    /// Custom history directory (defaults to XDG data location).
+    #[arg(long, value_name = "DIR")]
+    pub history_dir: Option<PathBuf>,
+}
+
+/// Arguments for the `history` subcommand.
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Custom history directory (defaults to XDG data location).
+    #[arg(long, value_name = "DIR")]
+    pub history_dir: Option<PathBuf>,
+
+    /// Show detailed summary for a specific history record ID.
+    #[arg(long, value_name = "ID")]
+    pub show: Option<String>,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
+}
+
+/// Arguments for the `compare` subcommand.
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    /// Older baseline report path or history record ID.
+    #[arg(value_name = "REPORT_A")]
+    pub report_a: String,
+
+    /// Newer target report path or history record ID.
+    #[arg(value_name = "REPORT_B")]
+    pub report_b: String,
+
+    /// Custom history directory (defaults to XDG data location).
+    #[arg(long, value_name = "DIR")]
+    pub history_dir: Option<PathBuf>,
+
+    /// Format byte sizes using decimal (base-1000) units instead of binary (base-1024).
+    #[arg(long)]
+    pub si: bool,
 }
 
 /// Parses CLI arguments and dispatches without TTY progress output.
@@ -310,7 +400,148 @@ fn dispatch(
                 args.jobs.map(|j| j as usize),
             )
         }
+        Commands::Report(args) => dispatch_report(args, stdout, stderr, stderr_is_tty, cancel),
+        Commands::History(args) => dispatch_history(args, stdout, stderr),
+        Commands::Compare(args) => dispatch_compare(args, stdout),
     }
+}
+
+fn open_history_store(history_dir: Option<PathBuf>) -> Result<HistoryStore, AppError> {
+    match history_dir {
+        Some(dir) => Ok(HistoryStore::new(
+            dir,
+            crate::reports::history::DEFAULT_MAX_HISTORY_RECORDS,
+        )),
+        None => HistoryStore::open_default(),
+    }
+}
+
+fn dispatch_report(
+    args: ReportArgs,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stderr_is_tty: bool,
+    cancel: &AtomicBool,
+) -> Result<(), AppError> {
+    let options = build_scan_options(&args.common)?;
+    let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
+    let analysis = analyzer::analyze(
+        &result,
+        AnalysisOptions {
+            top_n: args.top,
+            ..Default::default()
+        },
+    );
+    let dup_report = if args.with_duplicates {
+        Some(duplicates::find_duplicates_parallel_with_cancel(
+            &result,
+            ParallelConfig::default(),
+            cancel,
+        ))
+    } else {
+        None
+    };
+
+    if dup_report.as_ref().is_some_and(|d| d.cancelled) {
+        return Err(AppError::Cancelled);
+    }
+
+    let model = ReportModel::from_results(&options, &result, &analysis, dup_report.as_ref());
+    let format = match args.format {
+        CliReportFormat::Json => ReportFormat::Json,
+        CliReportFormat::Csv => ReportFormat::Csv,
+    };
+    let bytes = match format {
+        ReportFormat::Json => to_json_bytes(&model)?,
+        ReportFormat::Csv => to_csv_bytes(&model)?,
+    };
+
+    let written_path = write_report_atomically(&args.output, args.force, &bytes)?;
+    let mut msg = format!(
+        "Report written to {}",
+        format_path_for_display(&written_path)
+    );
+
+    if args.save_history {
+        let store = open_history_store(args.history_dir)?;
+        let id = store.save(&model)?;
+        msg.push_str(&format!(" (saved to history as {id})"));
+    }
+
+    write_output(stdout, stderr, &msg, &result.errors)
+}
+
+fn dispatch_history(
+    args: HistoryArgs,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), AppError> {
+    let store = open_history_store(args.history_dir)?;
+    let unit_system = if args.si {
+        UnitSystem::Decimal
+    } else {
+        UnitSystem::Binary
+    };
+
+    if let Some(id) = args.show {
+        let report = store.load(&id)?;
+        return write_output(
+            stdout,
+            stderr,
+            &format_stored_report_summary(&report, unit_system),
+            &[],
+        );
+    }
+
+    let listing = store.list()?;
+    writeln!(stdout, "{}", format_history_listing(&listing, unit_system)).map_err(|source| {
+        AppError::Io {
+            operation: "write stdout",
+            path: None,
+            source,
+        }
+    })?;
+    for issue in &listing.issues {
+        let _ = writeln!(
+            stderr,
+            "warning: history file '{}': {}",
+            issue.file_name, issue.message
+        );
+    }
+    Ok(())
+}
+
+fn dispatch_compare(args: CompareArgs, stdout: &mut impl Write) -> Result<(), AppError> {
+    let store = if Path::new(&args.report_a).exists() && Path::new(&args.report_b).exists() {
+        None
+    } else {
+        Some(open_history_store(args.history_dir)?)
+    };
+
+    let load = |spec: &str| -> Result<ReportModel, AppError> {
+        let p = Path::new(spec);
+        if p.exists() || spec.contains('/') || spec.ends_with(".json") {
+            read_json_report(p)
+        } else if let Some(s) = &store {
+            s.load(spec)
+        } else {
+            read_json_report(p)
+        }
+    };
+
+    let older = load(&args.report_a)?;
+    let newer = load(&args.report_b)?;
+    let cmp = compare_reports(&older, &newer)?;
+    let unit_system = if args.si {
+        UnitSystem::Decimal
+    } else {
+        UnitSystem::Binary
+    };
+    writeln!(stdout, "{}", format_comparison(&cmp, unit_system)).map_err(|source| AppError::Io {
+        operation: "write stdout",
+        path: None,
+        source,
+    })
 }
 
 fn run_scan(
