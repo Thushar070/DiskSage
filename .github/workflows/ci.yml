@@ -36,8 +36,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check all targets on MSRV
         run: cargo check --all-targets
       - name: Run tests on MSRV
         run: cargo test --all-targets
+      - name: Run Clippy on MSRV
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Build documentation on MSRV
+        run: cargo doc --no-deps

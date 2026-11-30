@@ -318,7 +318,7 @@ pub fn write_report_atomically(
         });
     }
 
-    if output_path.exists() && !force {
+    if fs::symlink_metadata(output_path).is_ok() && !force {
         return Err(AppError::Io {
             operation: "write report",
             path: Some(output_path.to_path_buf()),

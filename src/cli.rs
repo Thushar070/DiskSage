@@ -37,7 +37,8 @@ use crate::tui;
     name = "disksage",
     version,
     about = "A Linux-first disk-usage analyzer",
-    propagate_version = true
+    propagate_version = true,
+    after_help = "Examples:\n  disksage scan .\n  disksage analyze . --top 10 --exclude target\n  disksage duplicates . --jobs 4\n  disksage tui .\n  disksage clean . --duplicates"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -48,22 +49,35 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Traverse a target directory and report entry counts and completeness.
+    #[command(after_help = "Example:\n  disksage scan . --exclude target --exclude .git")]
     Scan(ScanArgs),
     /// Analyze directory totals, largest entries, and extension distribution.
+    #[command(after_help = "Example:\n  disksage analyze . --top 10 --si")]
     Analyze(AnalyzeArgs),
     /// List the largest files and directories under a target directory.
+    #[command(after_help = "Example:\n  disksage largest . --top 20")]
     Largest(LargestArgs),
     /// Detect duplicate files by size pre-grouping and streaming BLAKE3 hashing.
+    #[command(after_help = "Example:\n  disksage duplicates . --jobs 4 --exclude target")]
     Duplicates(DuplicatesArgs),
     /// Launch the hybrid interactive terminal user interface.
+    #[command(after_help = "Example:\n  disksage tui . --exclude target")]
     Tui(TuiArgs),
     /// Export scan and analysis results as a JSON or CSV report.
+    #[command(
+        after_help = "Example:\n  disksage report . --format json --output report.json --save-history"
+    )]
     Report(ReportArgs),
     /// List or inspect saved scan history records.
+    #[command(after_help = "Example:\n  disksage history\n  disksage history --show <ID>")]
     History(HistoryArgs),
     /// Compare two saved JSON reports or history records.
+    #[command(after_help = "Example:\n  disksage compare old.json new.json")]
     Compare(CompareArgs),
     /// Preview or safely clean up confirmed duplicates or explicitly selected files.
+    #[command(
+        after_help = "Examples:\n  disksage clean . --duplicates\n  disksage clean . --duplicates --execute --confirm"
+    )]
     Clean(CleanArgs),
 }
 

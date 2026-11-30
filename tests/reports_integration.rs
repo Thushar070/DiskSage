@@ -191,3 +191,23 @@ fn history_store_concurrent_saves_corruption_recovery_and_comparison() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn write_report_atomically_refuses_dangling_symlink_without_force() {
+    use disksage::reports::write_report_atomically;
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_temp_dir("dangling-report");
+    let link = dir.join("out.json");
+    symlink(dir.join("missing_target.json"), &link).expect("create dangling symlink");
+
+    let err = write_report_atomically(&link, false, b"{}").expect_err("must refuse without force");
+    assert!(err.to_string().contains("already exists"));
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "dangling symlink must remain untouched"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
