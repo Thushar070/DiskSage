@@ -69,6 +69,8 @@ fn cli_usage_errors_exit_two_on_stderr() {
         &["scan", "/tmp", "--unexpected"][..],
         &["scan", "/tmp", "--top", "5"][..],
         &["largest", "/tmp", "--top", "not-a-number"][..],
+        &["duplicates", "/tmp", "--jobs", "0"][..],
+        &["duplicates", "/tmp", "--jobs", "99"][..],
     ] {
         let output = Command::new(BIN)
             .args(args)
@@ -315,7 +317,7 @@ fn cli_duplicates_reports_groups_and_empty_case_cleanly() {
     fs::write(dir.join("unique.bin"), b"only-one").expect("write unique");
 
     let out = Command::new(BIN)
-        .arg("duplicates")
+        .args(["duplicates", "--jobs", "2"])
         .arg(&dir)
         .output()
         .expect("execute duplicates");

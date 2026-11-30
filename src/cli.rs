@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use clap::error::ErrorKind;
@@ -9,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::analyzer::{self, AnalysisOptions};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
-use crate::duplicates;
+use crate::duplicates::{self, MAX_WORKERS_CAP, ParallelConfig};
 use crate::error::AppError;
 use crate::format::{
     format_analysis_summary, format_duplicates_report, format_duration, format_largest_summary,
@@ -101,6 +102,15 @@ pub struct LargestArgs {
 pub struct DuplicatesArgs {
     #[command(flatten)]
     pub common: CommonScanArgs,
+
+    /// Maximum number of concurrent hashing workers (1..=32).
+    #[arg(
+        short = 'j',
+        long,
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u64).range(1..=(MAX_WORKERS_CAP as u64))
+    )]
+    pub jobs: Option<u64>,
 }
 
 /// Parses CLI arguments and dispatches without TTY progress output.
@@ -121,12 +131,27 @@ pub fn run_with_tty<I>(
 where
     I: IntoIterator<Item = OsString>,
 {
+    let cancel = AtomicBool::new(false);
+    run_with_context(args, stdout, stderr, stderr_is_tty, &cancel)
+}
+
+/// Parses CLI arguments, dispatches, and supports TTY progress and cooperative cancellation.
+pub fn run_with_context<I>(
+    args: I,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stderr_is_tty: bool,
+    cancel: &AtomicBool,
+) -> ExitCode
+where
+    I: IntoIterator<Item = OsString>,
+{
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => return handle_clap_error(err, stdout, stderr),
     };
 
-    match dispatch(cli, stdout, stderr, stderr_is_tty) {
+    match dispatch(cli, stdout, stderr, stderr_is_tty, cancel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -160,6 +185,7 @@ fn dispatch(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     stderr_is_tty: bool,
+    cancel: &AtomicBool,
 ) -> Result<(), AppError> {
     match cli.command {
         Commands::Scan(args) => {
@@ -209,7 +235,11 @@ fn dispatch(
         Commands::Duplicates(args) => {
             let options = build_scan_options(&args.common)?;
             let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
-            let report = duplicates::find_duplicates(&result);
+            let config = match args.jobs {
+                Some(j) => ParallelConfig::new(j as usize),
+                None => ParallelConfig::default(),
+            };
+            let report = duplicates::find_duplicates_parallel_with_cancel(&result, config, cancel);
             write_output(
                 stdout,
                 stderr,
@@ -222,6 +252,9 @@ fn dispatch(
                     "{}",
                     crate::format::format_duplicate_errors(&report.errors)
                 );
+            }
+            if report.cancelled {
+                return Err(AppError::Cancelled);
             }
             Ok(())
         }
@@ -504,6 +537,37 @@ mod tests {
         );
         assert_eq!(code_q, ExitCode::SUCCESS);
         assert!(err_q.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_duplicates_cancellation_returns_exit_130_and_partial_report() {
+        let dir = unique_temp_dir("cli-cancel");
+        fs::write(dir.join("a.bin"), b"same-content").expect("write a");
+        fs::write(dir.join("b.bin"), b"same-content").expect("write b");
+
+        let cancel = AtomicBool::new(true);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_context(
+            [
+                OsString::from("disksage"),
+                OsString::from("duplicates"),
+                dir.as_os_str().to_os_string(),
+            ],
+            &mut out,
+            &mut err,
+            false,
+            &cancel,
+        );
+
+        assert_eq!(code, ExitCode::from(crate::error::EXIT_CANCELLED));
+        let stdout = String::from_utf8_lossy(&out);
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stdout.contains("Duplicates partial"));
+        assert!(stderr.contains("hashing cancelled before completion"));
+        assert!(stderr.contains("operation cancelled by interrupt signal"));
 
         let _ = fs::remove_dir_all(&dir);
     }

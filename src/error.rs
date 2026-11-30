@@ -12,6 +12,9 @@ pub const EXIT_USAGE: u8 = 2;
 /// Process exit code for invalid or inaccessible target paths.
 pub const EXIT_INVALID_PATH: u8 = 3;
 
+/// Process exit code for operations cancelled via interrupt signal (128 + SIGINT).
+pub const EXIT_CANCELLED: u8 = 130;
+
 /// Specific reason a user-supplied path failed validation.
 #[derive(Debug)]
 pub enum PathValidationError {
@@ -58,6 +61,7 @@ pub enum AppError {
         path: Option<PathBuf>,
         source: io::Error,
     },
+    Cancelled,
 }
 
 impl AppError {
@@ -67,6 +71,7 @@ impl AppError {
             Self::CliUsage(_) => ExitCode::from(EXIT_USAGE),
             Self::InvalidPath { .. } => ExitCode::from(EXIT_INVALID_PATH),
             Self::Io { .. } => ExitCode::FAILURE,
+            Self::Cancelled => ExitCode::from(EXIT_CANCELLED),
         }
     }
 }
@@ -96,6 +101,7 @@ impl fmt::Display for AppError {
                 path: None,
                 source,
             } => write!(f, "{operation} failed: {source}"),
+            Self::Cancelled => f.write_str("operation cancelled by interrupt signal"),
         }
     }
 }
@@ -103,7 +109,7 @@ impl fmt::Display for AppError {
 impl Error for AppError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CliUsage(_) => None,
+            Self::CliUsage(_) | Self::Cancelled => None,
             Self::InvalidPath { reason, .. } => Some(reason),
             Self::Io { source, .. } => Some(source),
         }
@@ -136,6 +142,10 @@ mod tests {
             }
             .exit_code(),
             ExitCode::FAILURE
+        );
+        assert_eq!(
+            AppError::Cancelled.exit_code(),
+            ExitCode::from(EXIT_CANCELLED)
         );
     }
 

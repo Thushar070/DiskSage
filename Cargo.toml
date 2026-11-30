@@ -8,3 +8,5 @@ description = "A Linux-first disk-usage analyzer with a CLI and hybrid terminal 
 [dependencies]
 blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.3"
+rayon = "1.12.0"

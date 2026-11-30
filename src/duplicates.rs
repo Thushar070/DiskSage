@@ -1,20 +1,57 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+use rayon::prelude::*;
 
 use crate::analyzer::SizeTotal;
 use crate::domain::ByteSize;
 use crate::format::format_path_for_display;
 use crate::scanner::{EntryKind, ScanCompleteness, ScanEntry, ScanResult};
 
-/// Fixed 64 KiB streaming read buffer size.
+/// Fixed 64 KiB streaming read buffer size per worker.
 pub const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Default upper bound on concurrent hashing workers.
+pub const DEFAULT_MAX_WORKERS: usize = 8;
+
+/// Hard upper bound on configurable hashing workers.
+pub const MAX_WORKERS_CAP: usize = 32;
 
 /// Digest algorithm used for content verification.
 pub const DIGEST_ALGORITHM: &str = "BLAKE3";
+
+/// Bounded concurrency configuration for duplicate hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParallelConfig {
+    pub workers: usize,
+}
+
+impl ParallelConfig {
+    pub fn new(workers: usize) -> Self {
+        Self {
+            workers: workers.clamp(1, MAX_WORKERS_CAP),
+        }
+    }
+
+    /// Maximum combined streaming-buffer memory across all workers.
+    pub const fn max_buffer_bytes(self) -> usize {
+        self.workers * HASH_BUFFER_SIZE
+    }
+}
+
+impl Default for ParallelConfig {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        Self::new(cpus.min(DEFAULT_MAX_WORKERS))
+    }
+}
 
 /// A confirmed duplicate file entry (representing one unique underlying inode).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +76,7 @@ pub enum DuplicateErrorKind {
     NotFound,
     PermissionDenied,
     ChangedDuringHashing,
+    Cancelled,
     Io(io::Error),
 }
 
@@ -50,6 +88,7 @@ impl fmt::Display for DuplicateErrorKind {
             Self::ChangedDuringHashing => {
                 f.write_str("file changed during hashing; excluded from confirmed duplicates")
             }
+            Self::Cancelled => f.write_str("hashing cancelled before completion"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -86,6 +125,7 @@ pub struct DuplicateReport {
     pub hard_links_skipped: u64,
     pub errors: Vec<DuplicateError>,
     pub completeness: ScanCompleteness,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -99,13 +139,30 @@ struct CandidateInode {
     hard_link_paths: Vec<PathBuf>,
 }
 
-/// Identifies confirmed duplicate-content file groups from a `ScanResult`.
-///
-/// Groups regular files by length first, deduplicates hard links of the same
-/// inode so hard links are never mistaken for independent copies, and hashes
-/// only size buckets with at least two distinct inodes using a fixed 64 KiB
-/// streaming buffer.
+struct HashedCandidate {
+    size: ByteSize,
+    candidate: CandidateInode,
+    outcome: Result<[u8; 32], DuplicateErrorKind>,
+}
+
+/// Sequential reference implementation for duplicate-content detection.
 pub fn find_duplicates(scan: &ScanResult) -> DuplicateReport {
+    let cancel = AtomicBool::new(false);
+    find_duplicates_parallel_with_cancel(scan, ParallelConfig::new(1), &cancel)
+}
+
+/// Bounded parallel duplicate-content detection using a dedicated Rayon pool.
+pub fn find_duplicates_parallel(scan: &ScanResult, config: ParallelConfig) -> DuplicateReport {
+    let cancel = AtomicBool::new(false);
+    find_duplicates_parallel_with_cancel(scan, config, &cancel)
+}
+
+/// Bounded parallel duplicate-content detection supporting cooperative cancellation.
+pub fn find_duplicates_parallel_with_cancel(
+    scan: &ScanResult,
+    config: ParallelConfig,
+    cancel: &AtomicBool,
+) -> DuplicateReport {
     let mut size_buckets: BTreeMap<u64, Vec<&ScanEntry>> = BTreeMap::new();
     for entry in &scan.entries {
         if entry.kind == EntryKind::RegularFile {
@@ -116,68 +173,154 @@ pub fn find_duplicates(scan: &ScanResult) -> DuplicateReport {
         }
     }
 
-    let mut groups = Vec::new();
-    let mut errors = Vec::new();
-    let mut files_hashed = 0u64;
     let mut hard_links_skipped = 0u64;
-    let mut buf = vec![0u8; HASH_BUFFER_SIZE];
+    let mut work_items: Vec<(ByteSize, CandidateInode)> = Vec::new();
 
     for (size, mut entries) in size_buckets {
         if entries.len() < 2 {
             continue;
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-
         let candidates = group_by_inode(&entries, &mut hard_links_skipped);
         if candidates.len() < 2 {
             continue;
         }
-
         let expected_size = ByteSize::new(size);
-        let mut by_digest: HashMap<[u8; 32], Vec<DuplicateFile>> = HashMap::new();
-
         for candidate in candidates {
-            files_hashed = files_hashed.saturating_add(1);
-            match hash_file_streaming(&candidate.representative, expected_size, &mut buf) {
-                Ok(digest) => {
-                    by_digest.entry(digest).or_default().push(DuplicateFile {
-                        path: candidate.representative,
-                        hard_link_paths: candidate.hard_link_paths,
-                    });
+            work_items.push((expected_size, candidate));
+        }
+    }
+
+    let hashed_items = hash_work_items(work_items, config, cancel);
+    build_report(scan, hashed_items, hard_links_skipped, cancel)
+}
+
+fn hash_work_items(
+    work_items: Vec<(ByteSize, CandidateInode)>,
+    config: ParallelConfig,
+    cancel: &AtomicBool,
+) -> Vec<HashedCandidate> {
+    if config.workers <= 1 || work_items.len() < 2 {
+        let mut buf = vec![0u8; HASH_BUFFER_SIZE];
+        return work_items
+            .into_iter()
+            .map(|(size, candidate)| {
+                let outcome =
+                    hash_file_streaming(&candidate.representative, size, &mut buf, cancel);
+                HashedCandidate {
+                    size,
+                    candidate,
+                    outcome,
                 }
-                Err(kind) => {
-                    errors.push(DuplicateError {
-                        path: candidate.representative,
-                        kind,
-                    });
+            })
+            .collect();
+    }
+
+    let Ok(pool) = rayon::ThreadPoolBuilder::new()
+        .num_threads(config.workers)
+        .build()
+    else {
+        // Fall back to sequential execution if OS thread creation fails.
+        let mut buf = vec![0u8; HASH_BUFFER_SIZE];
+        return work_items
+            .into_iter()
+            .map(|(size, candidate)| {
+                let outcome =
+                    hash_file_streaming(&candidate.representative, size, &mut buf, cancel);
+                HashedCandidate {
+                    size,
+                    candidate,
+                    outcome,
                 }
+            })
+            .collect();
+    };
+
+    pool.install(|| {
+        work_items
+            .into_par_iter()
+            .map_init(
+                || vec![0u8; HASH_BUFFER_SIZE],
+                |buf, (size, candidate)| {
+                    let outcome = hash_file_streaming(&candidate.representative, size, buf, cancel);
+                    HashedCandidate {
+                        size,
+                        candidate,
+                        outcome,
+                    }
+                },
+            )
+            .collect()
+    })
+}
+
+fn build_report(
+    scan: &ScanResult,
+    hashed_items: Vec<HashedCandidate>,
+    hard_links_skipped: u64,
+    cancel: &AtomicBool,
+) -> DuplicateReport {
+    let mut by_size_and_digest: BTreeMap<(u64, [u8; 32]), Vec<DuplicateFile>> = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut files_hashed = 0u64;
+    let mut any_cancelled = cancel.load(AtomicOrdering::Relaxed);
+
+    for item in hashed_items {
+        match item.outcome {
+            Ok(digest) => {
+                files_hashed = files_hashed.saturating_add(1);
+                by_size_and_digest
+                    .entry((item.size.as_u64(), digest))
+                    .or_default()
+                    .push(DuplicateFile {
+                        path: item.candidate.representative,
+                        hard_link_paths: item.candidate.hard_link_paths,
+                    });
+            }
+            Err(DuplicateErrorKind::Cancelled) => {
+                any_cancelled = true;
+                errors.push(DuplicateError {
+                    path: item.candidate.representative,
+                    kind: DuplicateErrorKind::Cancelled,
+                });
+            }
+            Err(kind) => {
+                files_hashed = files_hashed.saturating_add(1);
+                errors.push(DuplicateError {
+                    path: item.candidate.representative,
+                    kind,
+                });
             }
         }
+    }
 
-        for (digest, mut files) in by_digest {
-            if files.len() < 2 {
-                continue;
-            }
-            files.sort_by(|a, b| a.path.cmp(&b.path));
+    errors.sort_by(|a, b| a.path.cmp(&b.path));
 
-            let mut total_logical_size = SizeTotal::ZERO;
-            for _ in 0..files.len() {
-                total_logical_size.add(expected_size);
-            }
-
-            let mut reclaimable_size = SizeTotal::ZERO;
-            for _ in 0..(files.len() - 1) {
-                reclaimable_size.add(expected_size);
-            }
-
-            groups.push(DuplicateGroup {
-                digest_hex: encode_hex(&digest),
-                file_size: expected_size,
-                files,
-                total_logical_size,
-                reclaimable_size,
-            });
+    let mut groups = Vec::new();
+    for ((size, digest), mut files) in by_size_and_digest {
+        if files.len() < 2 {
+            continue;
         }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let expected_size = ByteSize::new(size);
+
+        let mut total_logical_size = SizeTotal::ZERO;
+        for _ in 0..files.len() {
+            total_logical_size.add(expected_size);
+        }
+
+        let mut reclaimable_size = SizeTotal::ZERO;
+        for _ in 0..(files.len() - 1) {
+            reclaimable_size.add(expected_size);
+        }
+
+        groups.push(DuplicateGroup {
+            digest_hex: encode_hex(&digest),
+            file_size: expected_size,
+            files,
+            total_logical_size,
+            reclaimable_size,
+        });
     }
 
     groups.sort_by(compare_groups_desc);
@@ -193,12 +336,14 @@ pub fn find_duplicates(scan: &ScanResult) -> DuplicateReport {
         add_size_total(&mut total_reclaimable_size, group.reclaimable_size);
     }
 
-    let completeness =
-        if scan.stats.completeness() == ScanCompleteness::Partial || !errors.is_empty() {
-            ScanCompleteness::Partial
-        } else {
-            ScanCompleteness::Complete
-        };
+    let completeness = if scan.stats.completeness() == ScanCompleteness::Partial
+        || !errors.is_empty()
+        || any_cancelled
+    {
+        ScanCompleteness::Partial
+    } else {
+        ScanCompleteness::Complete
+    };
 
     DuplicateReport {
         algorithm: DIGEST_ALGORITHM,
@@ -211,6 +356,7 @@ pub fn find_duplicates(scan: &ScanResult) -> DuplicateReport {
         hard_links_skipped,
         errors,
         completeness,
+        cancelled: any_cancelled,
     }
 }
 
@@ -245,7 +391,12 @@ fn hash_file_streaming(
     path: &Path,
     expected_size: ByteSize,
     buf: &mut [u8],
+    cancel: &AtomicBool,
 ) -> Result<[u8; 32], DuplicateErrorKind> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err(DuplicateErrorKind::Cancelled);
+    }
+
     let pre_meta = fs::symlink_metadata(path).map_err(classify_io_error)?;
     if !pre_meta.file_type().is_file() || pre_meta.len() != expected_size.as_u64() {
         return Err(DuplicateErrorKind::ChangedDuringHashing);
@@ -256,6 +407,9 @@ fn hash_file_streaming(
     let mut bytes_read = 0u64;
 
     loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(DuplicateErrorKind::Cancelled);
+        }
         match file.read(buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -344,6 +498,16 @@ mod tests {
     }
 
     #[test]
+    fn parallel_config_bounds_workers_and_buffer_memory() {
+        assert_eq!(ParallelConfig::new(0).workers, 1);
+        assert_eq!(ParallelConfig::new(1000).workers, MAX_WORKERS_CAP);
+        assert_eq!(
+            ParallelConfig::new(4).max_buffer_bytes(),
+            4 * HASH_BUFFER_SIZE
+        );
+    }
+
+    #[test]
     fn blake3_streaming_matches_official_empty_and_known_vectors() {
         let dir = unique_temp_dir("vectors");
         let empty = dir.join("empty.bin");
@@ -351,15 +515,17 @@ mod tests {
         fs::write(&empty, b"").expect("write empty");
         fs::write(&abc, b"abc").expect("write abc");
 
+        let cancel = AtomicBool::new(false);
         let mut buf = vec![0u8; HASH_BUFFER_SIZE];
         let empty_digest =
-            hash_file_streaming(&empty, ByteSize::ZERO, &mut buf).expect("hash empty");
+            hash_file_streaming(&empty, ByteSize::ZERO, &mut buf, &cancel).expect("hash empty");
         assert_eq!(
             encode_hex(&empty_digest),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
 
-        let abc_digest = hash_file_streaming(&abc, ByteSize::new(3), &mut buf).expect("hash abc");
+        let abc_digest =
+            hash_file_streaming(&abc, ByteSize::new(3), &mut buf, &cancel).expect("hash abc");
         assert_eq!(
             encode_hex(&abc_digest),
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
@@ -404,7 +570,6 @@ mod tests {
             duration: Duration::ZERO,
         };
 
-        // Mutate `file` before hashing begins.
         fs::write(&file, b"123456789").expect("mutate file");
         fs::write(dir.join("other.bin"), b"12345").expect("write other");
 
@@ -416,6 +581,61 @@ mod tests {
             report.errors[0].kind,
             DuplicateErrorKind::ChangedDuringHashing
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_stops_hashing_and_marks_report_partial() {
+        let dir = unique_temp_dir("cancel");
+        let f1 = dir.join("a.bin");
+        let f2 = dir.join("b.bin");
+        fs::write(&f1, b"hello").expect("write a");
+        fs::write(&f2, b"hello").expect("write b");
+
+        let scan = ScanResult {
+            root: dir.clone(),
+            entries: vec![
+                ScanEntry {
+                    path: f1,
+                    kind: EntryKind::RegularFile,
+                    logical_size: ByteSize::new(5),
+                    device_id: Some(1),
+                    inode: Some(20),
+                    link_count: Some(1),
+                },
+                ScanEntry {
+                    path: f2,
+                    kind: EntryKind::RegularFile,
+                    logical_size: ByteSize::new(5),
+                    device_id: Some(1),
+                    inode: Some(21),
+                    link_count: Some(1),
+                },
+            ],
+            errors: Vec::new(),
+            stats: ScanStats {
+                files: 2,
+                directories: 1,
+                entries_processed: 3,
+                ..Default::default()
+            },
+            duration: Duration::ZERO,
+        };
+
+        let cancel = AtomicBool::new(true);
+        let report = find_duplicates_parallel_with_cancel(&scan, ParallelConfig::new(2), &cancel);
+        assert!(report.cancelled);
+        assert_eq!(report.completeness, ScanCompleteness::Partial);
+        assert!(report.groups.is_empty());
+        assert_eq!(report.files_hashed, 0);
+        assert_eq!(report.errors.len(), 2);
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|e| matches!(e.kind, DuplicateErrorKind::Cancelled))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

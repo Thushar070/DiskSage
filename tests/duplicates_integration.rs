@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use disksage::domain::{ByteSize, ScanOptions, UnitSystem, ValidatedPath};
 use disksage::duplicates::{
-    DIGEST_ALGORITHM, DuplicateErrorKind, HASH_BUFFER_SIZE, find_duplicates,
+    DIGEST_ALGORITHM, DuplicateErrorKind, HASH_BUFFER_SIZE, ParallelConfig, find_duplicates,
+    find_duplicates_parallel,
 };
 use disksage::scanner::{ScanCompleteness, scan};
 
@@ -208,5 +209,45 @@ fn symlinks_non_utf8_and_removed_or_unreadable_candidates_handled_honestly() {
     }
 
     fs::set_permissions(&f4_locked, fs::Permissions::from_mode(0o644)).expect("restore f4");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_and_sequential_duplicates_are_equivalent_and_deterministic() {
+    let dir = unique_temp_dir("par-seq-equiv");
+    let sub_a = dir.join("a");
+    let sub_b = dir.join("b");
+    fs::create_dir(&sub_a).expect("create a");
+    fs::create_dir(&sub_b).expect("create b");
+
+    let large_payload = vec![0x5Au8; HASH_BUFFER_SIZE * 2 + 17];
+    fs::write(sub_a.join("l1.bin"), &large_payload).expect("write l1");
+    fs::write(sub_b.join("l2.bin"), &large_payload).expect("write l2");
+
+    for i in 0..12 {
+        let content = format!("group-{}-payload", i % 4);
+        fs::write(sub_a.join(format!("f_{i:02}.txt")), content.as_bytes()).expect("write f");
+    }
+    fs::write(dir.join("unique.dat"), b"unique-len-1234567").expect("write unique");
+
+    let root = ValidatedPath::directory(&dir).expect("validate root");
+    let scan_res = scan(&ScanOptions::new(root, UnitSystem::Binary)).expect("scan");
+
+    let seq = find_duplicates(&scan_res);
+    for workers in [2, 4, 8] {
+        let par = find_duplicates_parallel(&scan_res, ParallelConfig::new(workers));
+        assert_eq!(par.algorithm, seq.algorithm);
+        assert_eq!(par.groups, seq.groups);
+        assert_eq!(par.total_groups, seq.total_groups);
+        assert_eq!(par.total_duplicate_files, seq.total_duplicate_files);
+        assert_eq!(par.total_logical_size, seq.total_logical_size);
+        assert_eq!(par.total_reclaimable_size, seq.total_reclaimable_size);
+        assert_eq!(par.files_hashed, seq.files_hashed);
+        assert_eq!(par.hard_links_skipped, seq.hard_links_skipped);
+        assert_eq!(par.completeness, seq.completeness);
+        assert_eq!(par.cancelled, seq.cancelled);
+        assert_eq!(par.errors.len(), seq.errors.len());
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
