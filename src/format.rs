@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::analyzer::{AnalysisResult, SizeTotal};
 use crate::domain::{ByteSize, ScanOptions, UnitSystem};
+use crate::duplicates::{DuplicateError, DuplicateReport};
 use crate::scanner::{ScanError, ScanResult};
 
 const BINARY_UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -217,6 +218,83 @@ pub fn format_scan_errors(errors: &[ScanError]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Formats duplicate-verification errors for stderr without emitting raw control characters.
+pub fn format_duplicate_errors(errors: &[DuplicateError]) -> String {
+    let mut out = String::new();
+    for err in errors {
+        out.push_str("warning: ");
+        out.push_str(&err.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats the Phase 5 duplicate-detection report for stdout.
+pub fn format_duplicates_report(options: &ScanOptions, report: &DuplicateReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Duplicates {} (algorithm: {}, root: {})",
+        report.completeness.as_str(),
+        report.algorithm,
+        format_path_for_display(options.root.as_path()),
+    );
+    let _ = writeln!(
+        out,
+        "  confirmed groups: {}, duplicate files: {}",
+        report.total_groups, report.total_duplicate_files,
+    );
+    let _ = writeln!(
+        out,
+        "  total duplicate size: {} ({} B)",
+        format_size_total(report.total_logical_size, options.unit_system),
+        report.total_logical_size.bytes.as_u64(),
+    );
+    let _ = writeln!(
+        out,
+        "  reclaimable size: {} ({} B)",
+        format_size_total(report.total_reclaimable_size, options.unit_system),
+        report.total_reclaimable_size.bytes.as_u64(),
+    );
+    let _ = writeln!(
+        out,
+        "  files hashed: {}, hard links deduplicated: {}, verification errors: {}",
+        report.files_hashed,
+        report.hard_links_skipped,
+        report.errors.len(),
+    );
+
+    if report.groups.is_empty() {
+        let _ = writeln!(out, "No duplicate files found.");
+    } else {
+        for (idx, group) in report.groups.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "Group {} ({} each, {} files, reclaimable: {}, blake3: {}):",
+                idx + 1,
+                format_byte_size(group.file_size, options.unit_system),
+                group.files.len(),
+                format_size_total(group.reclaimable_size, options.unit_system),
+                group.digest_hex,
+            );
+            for file in &group.files {
+                let _ = write!(out, "  {}", format_path_for_display(&file.path));
+                if !file.hard_link_paths.is_empty() {
+                    let links: Vec<String> = file
+                        .hard_link_paths
+                        .iter()
+                        .map(|p| format_path_for_display(p))
+                        .collect();
+                    let _ = write!(out, " [hard links: {}]", links.join(", "));
+                }
+                let _ = writeln!(out);
+            }
+        }
+    }
+
+    out.trim_end().to_owned()
 }
 
 #[cfg(test)]

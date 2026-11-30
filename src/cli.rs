@@ -9,10 +9,11 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::analyzer::{self, AnalysisOptions};
 use crate::domain::{MountPolicy, ScanOptions, UnitSystem, ValidatedPath};
+use crate::duplicates;
 use crate::error::AppError;
 use crate::format::{
-    format_analysis_summary, format_duration, format_largest_summary, format_scan_errors,
-    format_scan_summary,
+    format_analysis_summary, format_duplicates_report, format_duration, format_largest_summary,
+    format_scan_errors, format_scan_summary,
 };
 use crate::scanner;
 
@@ -38,6 +39,8 @@ pub enum Commands {
     Analyze(AnalyzeArgs),
     /// List the largest files and directories under a target directory.
     Largest(LargestArgs),
+    /// Detect duplicate files by size pre-grouping and streaming BLAKE3 hashing.
+    Duplicates(DuplicatesArgs),
 }
 
 /// Common options shared by filesystem-scanning subcommands.
@@ -91,6 +94,13 @@ pub struct LargestArgs {
     /// Maximum number of largest files and directories to display.
     #[arg(long, default_value_t = 20, value_name = "COUNT")]
     pub top: usize,
+}
+
+/// Arguments for the `duplicates` subcommand.
+#[derive(Debug, Args)]
+pub struct DuplicatesArgs {
+    #[command(flatten)]
+    pub common: CommonScanArgs,
 }
 
 /// Parses CLI arguments and dispatches without TTY progress output.
@@ -195,6 +205,25 @@ fn dispatch(
                 &format_largest_summary(&options, &analysis),
                 &result.errors,
             )
+        }
+        Commands::Duplicates(args) => {
+            let options = build_scan_options(&args.common)?;
+            let result = run_scan(&options, stderr, stderr_is_tty && !args.common.quiet)?;
+            let report = duplicates::find_duplicates(&result);
+            write_output(
+                stdout,
+                stderr,
+                &format_duplicates_report(&options, &report),
+                &result.errors,
+            )?;
+            if !report.errors.is_empty() {
+                let _ = write!(
+                    stderr,
+                    "{}",
+                    crate::format::format_duplicate_errors(&report.errors)
+                );
+            }
+            Ok(())
         }
     }
 }

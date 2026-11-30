@@ -6,4 +6,5 @@ rust-version = "1.85"
 description = "A Linux-first disk-usage analyzer with a CLI and hybrid terminal UI"
 
 [dependencies]
+blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }

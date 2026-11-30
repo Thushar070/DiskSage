@@ -26,6 +26,7 @@ fn cli_help_and_subcommand_help_exit_zero() {
         &["scan", "--help"][..],
         &["analyze", "--help"][..],
         &["largest", "--help"][..],
+        &["duplicates", "--help"][..],
     ] {
         let output = Command::new(BIN)
             .args(args)
@@ -304,4 +305,38 @@ fn cli_partial_scan_separates_stdout_and_stderr_without_tty_escapes() {
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore perms");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_duplicates_reports_groups_and_empty_case_cleanly() {
+    let dir = unique_temp_dir("duplicates-cli");
+    fs::write(dir.join("one.bin"), b"duplicate-bytes").expect("write one");
+    fs::write(dir.join("two.bin"), b"duplicate-bytes").expect("write two");
+    fs::write(dir.join("unique.bin"), b"only-one").expect("write unique");
+
+    let out = Command::new(BIN)
+        .arg("duplicates")
+        .arg(&dir)
+        .output()
+        .expect("execute duplicates");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Duplicates complete (algorithm: BLAKE3"));
+    assert!(stdout.contains("confirmed groups: 1, duplicate files: 2"));
+    assert!(stdout.contains("reclaimable size: 15 B (15 B)"));
+    assert!(out.stderr.is_empty());
+
+    let empty_dir = unique_temp_dir("duplicates-empty-cli");
+    let empty_out = Command::new(BIN)
+        .arg("duplicates")
+        .arg(&empty_dir)
+        .output()
+        .expect("execute duplicates on empty dir");
+    assert_eq!(empty_out.status.code(), Some(0));
+    let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
+    assert!(empty_stdout.contains("No duplicate files found."));
+    assert!(empty_out.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_dir);
 }
