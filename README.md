@@ -23,21 +23,54 @@ A Linux-first disk-usage analyzer written in Rust with a scriptable CLI and a hy
 
 ## Requirements & Installation
 
-- **Operating System**: Linux (`x86_64` verified; Windows and macOS are not tested).
-- **Rust Toolchain**: `1.85` or newer (Edition `2024`; verified on Rust `1.85.0` MSRV and Rust `1.95.0`).
-- **Build Dependencies**: Standard Rust toolchain (`cargo`, `rustc`) with no external C system library dependencies.
+- **Operating System**: Linux `x86_64` (`amd64`) — verified on Kali Linux Rolling (`2026.3`), Debian `trixie` (`13`), and Ubuntu `24.04` (glibc `2.39+`; Windows and macOS are not tested).
+- **Runtime Shared Libraries**: `libc6` (`libc.so.6`) and `libgcc-s1` (`libgcc_s.so.1`).
+- **Rust Toolchain (for building from source)**: `1.85` or newer (Edition `2024`; verified on Rust `1.85.0` MSRV and Rust `1.95.0`).
 
-Build from source:
+### Option 1: Debian / Ubuntu / Kali Package (`.deb`)
+
+Verify the checksum first, then install and verify:
 
 ```bash
-cargo build --release
+sha256sum -c SHA256SUMS --ignore-missing
+sudo dpkg -i disksage_0.1.0_amd64.deb
+disksage --version
+```
+
+Remove the package when no longer needed:
+
+```bash
+sudo dpkg -r disksage
+```
+
+### Option 2: Standalone Linux Archive (`.tar.gz`)
+
+Verify the checksum, extract, and run (or copy to `/usr/local/bin` or `~/.local/bin`):
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf disksage-v0.1.0-linux-x86_64.tar.gz
+cd disksage-v0.1.0-linux-x86_64
+./disksage --version
+```
+
+Optional installation to `PATH`:
+
+```bash
+sudo install -m 0755 ./disksage /usr/local/bin/disksage
+```
+
+### Option 3: Build from Source
+
+```bash
+cargo build --release --locked
 ./target/release/disksage --version
 ```
 
-Install locally from source:
+Or install locally via Cargo:
 
 ```bash
-cargo install --path .
+cargo install --path . --locked
 disksage --help
 ```
 

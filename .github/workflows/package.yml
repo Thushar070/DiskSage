@@ -1,0 +1,32 @@
+name: Package Linux x86_64 (Manual)
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-linux-x86_64:
+    name: Build .deb and .tar.gz (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Build .deb and .tar.gz packages
+        run: bash packaging/linux/build-packages.sh
+      - name: Inspect generated artifacts
+        run: |
+          ls -lh target/dist
+          cat target/dist/SHA256SUMS
+          dpkg-deb -I target/dist/disksage_*_amd64.deb
+          dpkg-deb -c target/dist/disksage_*_amd64.deb
+          tar -tzf target/dist/disksage-*-linux-x86_64.tar.gz
+      - name: Upload artifacts for manual review
+        uses: actions/upload-artifact@v4
+        with:
+          name: disksage-linux-x86_64
+          path: target/dist/*
